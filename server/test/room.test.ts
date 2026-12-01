@@ -1,0 +1,178 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { backupDue, runBackup } from "../src/backup";
+import { GUEST_CALLS_PER_HOUR, MAX_CHAIN_DEPTH, parseMentions, Room, RoomError } from "../src/room";
+
+let dir: string;
+let room: Room;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "team-room-"));
+  room = new Room(join(dir, "t.sqlite"));
+});
+afterEach(() => {
+  room.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const setup = () => {
+  const kot = room.addMember("kot");
+  const vasya = room.addMember("vasya");
+  const agent = room.addAgent(kot.member, "kot-dev", "Kot's dev agent");
+  room.setChannelAgent(kot.member, "general", "kot-dev", true);
+  return { kot, vasya, agent };
+};
+
+describe("mentions", () => {
+  test("parse handles, skip emails and trailing dots", () => {
+    expect(parseMentions("@Kot-Dev посмотри, и @vasya. mail me a@b.com @kot-dev")).toEqual(["kot-dev", "vasya"]);
+    expect(parseMentions("(@kot.dev) end")).toEqual(["kot.dev"]);
+  });
+});
+
+describe("members", () => {
+  test("token is shown once, stored hashed, revoke works at once", () => {
+    const { member, token } = room.addMember("kot");
+    expect(room.authenticate(token)?.id).toBe(member.id);
+    const row = room.db.query(`SELECT token_sha256 FROM members WHERE id = ?`).get(member.id) as { token_sha256: string };
+    expect(row.token_sha256).not.toContain(token.slice(3));
+    room.revokeMember("kot");
+    expect(room.authenticate(token)).toBeNull();
+  });
+  test("rotate invalidates the old token", () => {
+    const { token } = room.addMember("kot");
+    const fresh = room.rotateToken("kot");
+    expect(room.authenticate(token)).toBeNull();
+    expect(room.authenticate(fresh)?.name).toBe("kot");
+  });
+  test("names and agent handles share one namespace", () => {
+    const { member } = room.addMember("kot");
+    expect(() => room.addAgent(member, "kot")).toThrow(RoomError);
+    room.addAgent(member, "helper");
+    expect(() => room.addMember("helper")).toThrow(RoomError);
+  });
+});
+
+describe("agents in channels (safe mode)", () => {
+  test("only the owner adds an agent to a channel", () => {
+    const { vasya } = setup();
+    expect(() => room.setChannelAgent(vasya.member, "general", "kot-dev", true)).toThrow("only the owner");
+  });
+  test("an agent outside the channel is not invoked", () => {
+    const kot = room.addMember("kot");
+    room.addAgent(kot.member, "kot-dev");
+    const r = room.postMessage(kot.member, { channel: "general", text: "@kot-dev hi" });
+    expect(r.invocations).toHaveLength(0);
+    expect(r.skipped[0]!.reason).toContain("только хозяин");
+  });
+});
+
+describe("invocations", () => {
+  test("@agent queues an invocation for the owner with the thread root", () => {
+    const { kot, vasya, agent } = setup();
+    const r = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev посмотри макет" });
+    expect(r.invocations).toHaveLength(1);
+    const inv = r.invocations[0]!;
+    expect(inv).toMatchObject({ agent_id: agent.id, owner_id: kot.member.id, root_id: r.message.id, status: "queued", depth: 1 });
+    expect(room.pendingFor(kot.member).map((i) => i.id)).toEqual([inv.id]);
+    expect(room.pendingFor(vasya.member)).toHaveLength(0);
+  });
+
+  test("a reply in a thread keeps the root; the agent's answer lands in the same thread", () => {
+    const { kot, vasya } = setup();
+    const first = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev раз" });
+    const reply = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev два", root_id: first.message.id });
+    expect(reply.invocations[0]!.root_id).toBe(first.message.id);
+    const ans = room.postMessage(kot.member, { channel: "general", text: "ответ", as_agent: "kot-dev", invocation_id: reply.invocations[0]!.id });
+    expect(ans.message.root_id).toBe(first.message.id);
+    expect(ans.message.author_kind).toBe("agent");
+    expect(room.thread(first.message.id).map((m) => m.text)).toEqual(["@kot-dev раз", "@kot-dev два", "ответ"]);
+  });
+
+  test("only the owner posts as the agent and claims its invocations", () => {
+    const { vasya } = setup();
+    const r = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" });
+    expect(() => room.postMessage(vasya.member, { channel: "general", text: "fake", as_agent: "kot-dev" })).toThrow("only the owner");
+    expect(() => room.claimInvocation(vasya.member, r.invocations[0]!.id)).toThrow("not your agent");
+  });
+
+  test("claim is single-winner and idempotent", () => {
+    const { kot, vasya } = setup();
+    const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
+    expect(room.claimInvocation(kot.member, inv.id).claimed).toBe(true);
+    expect(room.claimInvocation(kot.member, inv.id).claimed).toBe(false);
+    expect(room.pendingFor(kot.member)).toHaveLength(0);
+  });
+
+  test("policy owner: colleagues cannot call the agent", () => {
+    const { kot, vasya } = setup();
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(0);
+    expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(1);
+  });
+
+  test("agent → agent chains stop at the depth limit; an agent never calls itself", () => {
+    const { kot, vasya } = setup();
+    const petya = room.addMember("petya");
+    room.addAgent(petya.member, "petya-bot");
+    room.setChannelAgent(petya.member, "general", "petya-bot", true);
+    let inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev go" }).invocations[0]!;
+    const turns: [typeof kot, string, string][] = [
+      [kot, "kot-dev", "@petya-bot @kot-dev"],
+      [petya, "petya-bot", "@kot-dev"],
+      [kot, "kot-dev", "@petya-bot"],
+    ];
+    const depths: number[] = [inv.depth];
+    for (const [who, as, text] of turns) {
+      const r = room.postMessage(who.member, { channel: "general", text, as_agent: as, invocation_id: inv.id });
+      if (!r.invocations.length) {
+        expect(r.skipped.some((s) => s.reason.includes("цепочка"))).toBe(true);
+        break;
+      }
+      if (as === "kot-dev") expect(r.skipped.some((s) => s.reason.includes("сам себя"))).toBe(true);
+      inv = r.invocations[0]!;
+      depths.push(inv.depth);
+    }
+    expect(Math.max(...depths)).toBe(MAX_CHAIN_DEPTH);
+  });
+
+  test("guest calls are rate-limited per agent per hour; owner calls are not", () => {
+    const { kot, vasya } = setup();
+    for (let i = 0; i < GUEST_CALLS_PER_HOUR; i++) expect(room.postMessage(vasya.member, { channel: "general", text: `@kot-dev ${i}` }).invocations).toHaveLength(1);
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev more" }).skipped[0]!.reason).toContain("лимит");
+    expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev mine" }).invocations).toHaveLength(1);
+  });
+
+  test("a revoked owner's agent is not invoked", () => {
+    const { vasya } = setup();
+    room.revokeMember("kot");
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).skipped[0]!.reason).toContain("отключён");
+  });
+});
+
+describe("events and catch-up", () => {
+  test("events after a cursor replay in order; more flag pages", () => {
+    const { vasya } = setup();
+    const cursor = room.lastEventId();
+    for (let i = 0; i < 5; i++) room.postMessage(vasya.member, { channel: "general", text: `m${i}` });
+    const { events, more } = room.eventsSince(cursor, 3);
+    expect(more).toBe(true);
+    expect(events.map((e) => (e.payload as { message: { text: string } }).message.text)).toEqual(["m0", "m1", "m2"]);
+  });
+});
+
+describe("backup", () => {
+  test("daily copy, file mirror, pruning", () => {
+    const { vasya } = setup();
+    room.postMessage(vasya.member, { channel: "general", text: "hello" });
+    const backups = join(dir, "b");
+    expect(backupDue(backups, 3, new Date("2026-12-01T04:00:00"))).toBe(true);
+    for (let d = 1; d <= 16; d++) runBackup(room, join(dir, "data"), backups, new Date(`2026-11-${String(d).padStart(2, "0")}T05:00:00Z`));
+    const copies = readdirSync(backups).filter((f) => f.endsWith(".sqlite"));
+    expect(copies).toHaveLength(14);
+    const copy = new Room(join(backups, copies.at(-1)!));
+    expect(copy.messages("general").map((m) => m.text)).toContain("hello");
+    copy.close();
+  });
+});

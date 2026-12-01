@@ -1,0 +1,97 @@
+// RoomClient and RoomConnection against a real room server in this process.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startServer, type RoomServer } from "../../server/src/http";
+import { Room } from "../../server/src/room";
+import { RoomClient, RoomConnection, RoomHttpError, type Invocation, type RoomEvent } from "./client";
+
+let dir: string;
+let room: Room;
+let srv: RoomServer;
+let kotToken: string;
+let vasyaToken: string;
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), "team-client-"));
+  room = new Room(join(dir, "t.sqlite"));
+  srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {} });
+  kotToken = room.addMember("kot").token;
+  vasyaToken = room.addMember("vasya").token;
+});
+afterAll(() => {
+  srv.stop();
+  room.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+const until = async (cond: () => boolean, ms = 3000) => {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > ms) throw new Error("timeout");
+    await Bun.sleep(20);
+  }
+};
+
+test("REST: bad token is 401, files round-trip, agents are owner-only", async () => {
+  await expect(new RoomClient(srv.url, "tm_nope").me()).rejects.toBeInstanceOf(RoomHttpError);
+  const kot = new RoomClient(srv.url, kotToken);
+  const vasya = new RoomClient(srv.url, vasyaToken);
+  const bytes = new TextEncoder().encode("макет v1");
+  const { file } = await vasya.upload(bytes, "макет.txt", "text/plain");
+  expect(file.name).toBe("макет.txt");
+  expect(new TextDecoder().decode(await kot.download(file.id))).toBe("макет v1");
+  await kot.addAgent("kot-dev", "dev");
+  await expect(vasya.setChannelAgent("general", "kot-dev", true)).rejects.toThrow("only the owner");
+  await kot.setChannelAgent("general", "kot-dev", true);
+});
+
+test("WebSocket: live events, catch-up after a drop, queued invocations on reconnect, revoke closes", async () => {
+  const kotEvents: RoomEvent[] = [];
+  const kotInv: Invocation[] = [];
+  let cursor = room.lastEventId();
+  const handlers = {
+    cursor: () => cursor,
+    onEvent: (e: RoomEvent) => {
+      kotEvents.push(e);
+      cursor = e.id;
+    },
+    onInvocations: (items: Invocation[]) => {
+      kotInv.push(...items);
+    },
+  };
+  let kotConn = new RoomConnection(srv.url, kotToken, handlers).start();
+  await until(() => kotConn.status.state === "online");
+  const vasya = new RoomClient(srv.url, vasyaToken);
+  await vasya.post({ channel: "general", text: "привет" });
+  await until(() => kotEvents.some((e) => e.type === "message.created"));
+
+  // kot goes offline; vasya writes and calls kot's agent
+  kotConn.stop();
+  const before = kotEvents.length;
+  await vasya.post({ channel: "general", text: "пока тебя не было" });
+  const { invocations } = await vasya.post({ channel: "general", text: "@kot-dev посмотри" });
+  expect(invocations).toHaveLength(1);
+
+  kotConn = new RoomConnection(srv.url, kotToken, handlers).start();
+  await until(() => kotInv.some((i) => i.id === invocations[0]!.id));
+  await kotConn.idle();
+  const texts = kotEvents.slice(before).filter((e) => e.type === "message.created").map((e) => (e.payload as { message: { text: string } }).message.text);
+  expect(texts).toEqual(["пока тебя не было", "@kot-dev посмотри"]);
+  // events arrive exactly once and in order
+  const ids = kotEvents.map((e) => e.id);
+  expect(new Set(ids).size).toBe(ids.length);
+  expect([...ids].sort((a, b) => a - b)).toEqual(ids);
+
+  // the owner claims; the agent answers in the same thread
+  const kot = new RoomClient(srv.url, kotToken);
+  expect((await kot.claim(invocations[0]!.id)).claimed).toBe(true);
+  const ans = await kot.post({ channel: "general", text: "готово", as_agent: "kot-dev", invocation_id: invocations[0]!.id });
+  expect(ans.message.root_id).toBe(invocations[0]!.root_id);
+
+  // revoke: the live socket is closed and the token is dead
+  room.revokeMember("kot");
+  await until(() => kotConn.status.state === "offline");
+  expect(kotConn.status.error).toContain("revoked");
+  await expect(kot.me()).rejects.toThrow("unauthorized");
+  kotConn.stop();
+});

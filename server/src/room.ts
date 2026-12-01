@@ -1,0 +1,481 @@
+// Room: the team chat's state and rules, independent of HTTP.
+//
+// One SQLite database holds members (people with tokens), agents (handles
+// owned by a member), channels, messages with threads, file metadata,
+// agent invocations and an append-only event log. Clients catch up after a
+// disconnect by reading events after their last seen id.
+import { Database } from "bun:sqlite";
+import { createHash, randomBytes } from "node:crypto";
+
+export const SERVER_VERSION = "0.1.0";
+export const MIN_PLUGIN_VERSION = "0.1.0";
+
+/** How deep agent → agent calls may chain (a person's @ is depth 1). */
+export const MAX_CHAIN_DEPTH = 3;
+/** Invocations of one agent per hour by people other than its owner. */
+export const GUEST_CALLS_PER_HOUR = 20;
+export const MAX_TEXT = 20_000;
+
+export type Member = { id: string; name: string; created_at: number; revoked_at: number | null; is_admin: number };
+export type Agent = { id: string; handle: string; owner_id: string; title: string; policy: "all" | "owner"; created_at: number; removed_at: number | null };
+export type Channel = { id: string; name: string; topic: string; created_at: number; agent_ids: string[] };
+export type FileMeta = { id: string; sha256: string; name: string; mime: string; size: number; uploader_id: string; created_at: number };
+export type Author = { kind: "member" | "agent"; id: string };
+export type Message = {
+  id: number;
+  channel_id: string;
+  root_id: number | null;
+  author_kind: "member" | "agent";
+  author_id: string;
+  text: string;
+  mentions: string[];
+  files: FileMeta[];
+  invocation_id: string | null;
+  created_at: number;
+};
+export type InvocationStatus = "queued" | "delivered" | "running" | "done" | "failed";
+export type Invocation = {
+  id: string;
+  agent_id: string;
+  owner_id: string;
+  channel_id: string;
+  root_id: number;
+  message_id: number;
+  requested_by_kind: "member" | "agent";
+  requested_by_id: string;
+  depth: number;
+  status: InvocationStatus;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+};
+export type RoomEvent = { id: number; type: string; payload: unknown; created_at: number };
+export type Skip = { handle: string; reason: string };
+
+export class RoomError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const id = (prefix: string) => `${prefix}_${randomBytes(8).toString("hex")}`;
+export const NAME_RE = /^[a-z0-9][a-z0-9_.-]{1,31}$/;
+const MENTION_RE = /(^|[^a-zA-Z0-9_.@-])@([a-zA-Z0-9][a-zA-Z0-9_.-]{1,31})/g;
+
+/** Handles mentioned in a text, lowercased, unique, in order. Trailing dots are punctuation. */
+export function parseMentions(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(MENTION_RE)) {
+    const h = m[2]!.replace(/[.]+$/, "").toLowerCase();
+    if (h && !out.includes(h)) out.push(h);
+  }
+  return out;
+}
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, token_sha256 TEXT UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, revoked_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, handle TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', policy TEXT NOT NULL DEFAULT 'all', created_at INTEGER NOT NULL, removed_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, topic TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS channel_agents (channel_id TEXT NOT NULL, agent_id TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (channel_id, agent_id))`,
+  `CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT NOT NULL, root_id INTEGER, author_kind TEXT NOT NULL, author_id TEXT NOT NULL, text TEXT NOT NULL, mentions TEXT NOT NULL DEFAULT '[]', files TEXT NOT NULL DEFAULT '[]', invocation_id TEXT, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS messages_channel ON messages (channel_id, id)`,
+  `CREATE INDEX IF NOT EXISTS messages_root ON messages (root_id, id)`,
+  `CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, uploader_id TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS invocations (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, owner_id TEXT NOT NULL, channel_id TEXT NOT NULL, root_id INTEGER NOT NULL, message_id INTEGER NOT NULL, requested_by_kind TEXT NOT NULL, requested_by_id TEXT NOT NULL, depth INTEGER NOT NULL, status TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS invocations_owner ON invocations (owner_id, status)`,
+  `CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+];
+
+type MessageRow = Omit<Message, "mentions" | "files"> & { mentions: string; files: string };
+
+export class Room {
+  readonly db: Database;
+  /** Called after every appended event (the HTTP layer fans it out over WebSocket). */
+  onEvent: (e: RoomEvent) => void = () => {};
+  now: () => number = () => Date.now();
+
+  constructor(path: string) {
+    this.db = new Database(path, { create: true, strict: true });
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+    for (const s of SCHEMA) this.db.exec(s);
+    if (!this.channelByName("general")) this.db.query(`INSERT INTO channels (id, name, topic, created_at) VALUES (?, 'general', 'Общий канал команды', ?)`).run(id("ch"), this.now());
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  // ------------------------------------------------------------ members
+
+  /** New member with a fresh token. The token is returned once and stored only as sha256. */
+  addMember(name: string, opts: { admin?: boolean } = {}): { member: Member; token: string } {
+    name = name.trim().toLowerCase();
+    if (!NAME_RE.test(name)) throw new RoomError(400, "name: 2–32 chars, a-z 0-9 _ . -, starts with a letter or digit");
+    if (this.handleTaken(name)) throw new RoomError(409, `name ${name} is taken`);
+    const token = `tm_${randomBytes(32).toString("hex")}`;
+    const m = { id: id("m"), name, created_at: this.now() };
+    this.db.query(`INSERT INTO members (id, name, token_sha256, is_admin, created_at) VALUES (?, ?, ?, ?, ?)`).run(m.id, name, sha256(token), opts.admin ? 1 : 0, m.created_at);
+    const member = this.member(m.id)!;
+    this.emit("member.updated", { member });
+    return { member, token };
+  }
+
+  /** New token for an existing member; the old one stops working at once. */
+  rotateToken(name: string): string {
+    const m = this.memberByName(name);
+    if (!m || m.revoked_at) throw new RoomError(404, `no active member ${name}`);
+    const token = `tm_${randomBytes(32).toString("hex")}`;
+    this.db.query(`UPDATE members SET token_sha256 = ? WHERE id = ?`).run(sha256(token), m.id);
+    return token;
+  }
+
+  revokeMember(name: string): Member {
+    const m = this.memberByName(name);
+    if (!m) throw new RoomError(404, `no member ${name}`);
+    if (!m.revoked_at) this.db.query(`UPDATE members SET revoked_at = ?, token_sha256 = NULL WHERE id = ?`).run(this.now(), m.id);
+    const member = this.member(m.id)!;
+    this.emit("member.updated", { member });
+    return member;
+  }
+
+  authenticate(token: string | null | undefined): Member | null {
+    if (!token || !token.startsWith("tm_")) return null;
+    return (this.db.query(`SELECT id, name, created_at, revoked_at, is_admin FROM members WHERE token_sha256 = ? AND revoked_at IS NULL`).get(sha256(token)) as Member | null) ?? null;
+  }
+
+  member(id: string): Member | null {
+    return (this.db.query(`SELECT id, name, created_at, revoked_at, is_admin FROM members WHERE id = ?`).get(id) as Member | null) ?? null;
+  }
+  memberByName(name: string): Member | null {
+    return (this.db.query(`SELECT id, name, created_at, revoked_at, is_admin FROM members WHERE name = ?`).get(name.toLowerCase()) as Member | null) ?? null;
+  }
+  members(): Member[] {
+    return this.db.query(`SELECT id, name, created_at, revoked_at, is_admin FROM members ORDER BY name`).all() as Member[];
+  }
+  isActive(memberId: string): boolean {
+    const m = this.member(memberId);
+    return !!m && !m.revoked_at;
+  }
+
+  private handleTaken(name: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM members WHERE name = ? UNION SELECT 1 FROM agents WHERE handle = ?`).get(name, name);
+  }
+
+  // ------------------------------------------------------------ agents
+
+  addAgent(owner: Member, handle: string, title = ""): Agent {
+    handle = handle.trim().toLowerCase().replace(/^@/, "");
+    if (!NAME_RE.test(handle)) throw new RoomError(400, "handle: 2–32 chars, a-z 0-9 _ . -");
+    if (handle === "all" || handle === "here" || handle === "channel") throw new RoomError(400, `handle ${handle} is reserved`);
+    const old = this.agentByHandle(handle);
+    if (old?.removed_at && old.owner_id === owner.id) {
+      this.db.query(`UPDATE agents SET removed_at = NULL, title = ? WHERE id = ?`).run(title.slice(0, 200), old.id);
+    } else {
+      if (this.handleTaken(handle)) throw new RoomError(409, `handle ${handle} is taken`);
+      this.db.query(`INSERT INTO agents (id, handle, owner_id, title, policy, created_at) VALUES (?, ?, ?, ?, 'all', ?)`).run(id("a"), handle, owner.id, title.slice(0, 200), this.now());
+    }
+    const agent = this.agentByHandle(handle)!;
+    this.emit("agent.updated", { agent });
+    return agent;
+  }
+
+  updateAgent(owner: Member, handle: string, patch: { title?: string; policy?: "all" | "owner" }): Agent {
+    const a = this.ownAgent(owner, handle);
+    if (patch.title !== undefined) this.db.query(`UPDATE agents SET title = ? WHERE id = ?`).run(patch.title.slice(0, 200), a.id);
+    if (patch.policy !== undefined) {
+      if (patch.policy !== "all" && patch.policy !== "owner") throw new RoomError(400, "policy is all or owner");
+      this.db.query(`UPDATE agents SET policy = ? WHERE id = ?`).run(patch.policy, a.id);
+    }
+    const agent = this.agentByHandle(a.handle)!;
+    this.emit("agent.updated", { agent });
+    return agent;
+  }
+
+  removeAgent(owner: Member, handle: string): Agent {
+    const a = this.ownAgent(owner, handle);
+    this.db.query(`UPDATE agents SET removed_at = ? WHERE id = ?`).run(this.now(), a.id);
+    this.db.query(`DELETE FROM channel_agents WHERE agent_id = ?`).run(a.id);
+    const agent = this.agentByHandle(a.handle)!;
+    this.emit("agent.updated", { agent });
+    for (const c of this.channels()) this.emit("channel.updated", { channel: c });
+    return agent;
+  }
+
+  private ownAgent(owner: Member, handle: string): Agent {
+    const a = this.agentByHandle(handle.replace(/^@/, ""));
+    if (!a || a.removed_at) throw new RoomError(404, `no agent ${handle}`);
+    if (a.owner_id !== owner.id) throw new RoomError(403, `only the owner of @${a.handle} can change it`);
+    return a;
+  }
+
+  agentByHandle(handle: string): Agent | null {
+    return (this.db.query(`SELECT * FROM agents WHERE handle = ?`).get(handle.toLowerCase()) as Agent | null) ?? null;
+  }
+  agent(id: string): Agent | null {
+    return (this.db.query(`SELECT * FROM agents WHERE id = ?`).get(id) as Agent | null) ?? null;
+  }
+  agents(): Agent[] {
+    return this.db.query(`SELECT * FROM agents ORDER BY handle`).all() as Agent[];
+  }
+
+  // ------------------------------------------------------------ channels
+
+  addChannel(name: string, topic = ""): Channel {
+    name = name.trim().toLowerCase().replace(/^#/, "");
+    if (!NAME_RE.test(name)) throw new RoomError(400, "channel name: 2–32 chars, a-z 0-9 _ . -");
+    if (this.channelByName(name)) throw new RoomError(409, `channel ${name} exists`);
+    this.db.query(`INSERT INTO channels (id, name, topic, created_at) VALUES (?, ?, ?, ?)`).run(id("ch"), name, topic, this.now());
+    const channel = this.channelByName(name)!;
+    this.emit("channel.updated", { channel });
+    return channel;
+  }
+
+  channelByName(name: string): Channel | null {
+    const c = this.db.query(`SELECT * FROM channels WHERE name = ?`).get(name.toLowerCase().replace(/^#/, "")) as Omit<Channel, "agent_ids"> | null;
+    return c ? this.withAgents(c) : null;
+  }
+  channel(id: string): Channel | null {
+    const c = this.db.query(`SELECT * FROM channels WHERE id = ?`).get(id) as Omit<Channel, "agent_ids"> | null;
+    return c ? this.withAgents(c) : null;
+  }
+  channels(): Channel[] {
+    return (this.db.query(`SELECT * FROM channels ORDER BY name`).all() as Omit<Channel, "agent_ids">[]).map((c) => this.withAgents(c));
+  }
+  private withAgents(c: Omit<Channel, "agent_ids">): Channel {
+    const rows = this.db.query(`SELECT agent_id FROM channel_agents WHERE channel_id = ? ORDER BY added_at`).all(c.id) as { agent_id: string }[];
+    return { ...c, agent_ids: rows.map((r) => r.agent_id) };
+  }
+
+  /** Safe mode: only the agent's owner adds it to a channel or removes it. */
+  setChannelAgent(owner: Member, channelName: string, handle: string, present: boolean): Channel {
+    const ch = this.channelByName(channelName);
+    if (!ch) throw new RoomError(404, `no channel ${channelName}`);
+    const a = this.ownAgent(owner, handle);
+    if (present) this.db.query(`INSERT OR IGNORE INTO channel_agents (channel_id, agent_id, added_by, added_at) VALUES (?, ?, ?, ?)`).run(ch.id, a.id, owner.id, this.now());
+    else this.db.query(`DELETE FROM channel_agents WHERE channel_id = ? AND agent_id = ?`).run(ch.id, a.id);
+    const channel = this.channel(ch.id)!;
+    this.emit("channel.updated", { channel });
+    return channel;
+  }
+
+  // ------------------------------------------------------------ files
+
+  addFile(uploader: Member, meta: { sha256: string; name: string; mime: string; size: number }): FileMeta {
+    const name = meta.name.replace(/[/\\\0]/g, "_").replace(/^\.+/, "_").slice(0, 200) || "file";
+    const f: FileMeta = { id: id("f"), sha256: meta.sha256, name, mime: meta.mime.slice(0, 100) || "application/octet-stream", size: meta.size, uploader_id: uploader.id, created_at: this.now() };
+    this.db.query(`INSERT INTO files (id, sha256, name, mime, size, uploader_id, created_at) VALUES ($id, $sha256, $name, $mime, $size, $uploader_id, $created_at)`).run(f);
+    return f;
+  }
+  file(id: string): FileMeta | null {
+    return (this.db.query(`SELECT * FROM files WHERE id = ?`).get(id) as FileMeta | null) ?? null;
+  }
+
+  // ------------------------------------------------------------ messages
+
+  /**
+   * Post a message as a member, or as one of the member's agents (`asAgent`).
+   * Mentions of agents in the channel become invocations queued for the
+   * agent owner's bb. Returns the message, new invocations and skipped mentions.
+   */
+  postMessage(
+    caller: Member,
+    input: { channel: string; text: string; root_id?: number | null; file_ids?: string[]; as_agent?: string | null; invocation_id?: string | null },
+  ): { message: Message; invocations: Invocation[]; skipped: Skip[] } {
+    const ch = this.channelByName(input.channel) ?? this.channel(input.channel);
+    if (!ch) throw new RoomError(404, `no channel ${input.channel}`);
+    const text = (input.text ?? "").trim();
+    const fileIds = [...new Set(input.file_ids ?? [])];
+    if (!text && !fileIds.length) throw new RoomError(400, "empty message");
+    if (text.length > MAX_TEXT) throw new RoomError(413, `text is longer than ${MAX_TEXT} chars`);
+    if (fileIds.length > 10) throw new RoomError(400, "at most 10 files per message");
+    const files = fileIds.map((fid) => this.file(fid) ?? (() => { throw new RoomError(400, `no file ${fid}`); })());
+
+    let author: Author = { kind: "member", id: caller.id };
+    let parentInvocation: Invocation | null = null;
+    if (input.as_agent) {
+      const a = this.ownAgent(caller, input.as_agent);
+      author = { kind: "agent", id: a.id };
+      if (input.invocation_id) {
+        parentInvocation = this.invocation(input.invocation_id);
+        if (!parentInvocation || parentInvocation.agent_id !== a.id) throw new RoomError(400, "invocation does not belong to this agent");
+      }
+    } else if (input.invocation_id) throw new RoomError(400, "invocation_id needs as_agent");
+
+    let rootId: number | null = null;
+    if (input.root_id) {
+      const root = this.message(input.root_id);
+      if (!root || root.channel_id !== ch.id) throw new RoomError(400, "root message is not in this channel");
+      rootId = root.root_id ?? root.id;
+    } else if (parentInvocation) rootId = parentInvocation.root_id;
+
+    const mentions = parseMentions(text);
+    const now = this.now();
+    const res = this.db
+      .query(`INSERT INTO messages (channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+      .get(ch.id, rootId, author.kind, author.id, text, JSON.stringify(mentions), JSON.stringify(files), parentInvocation?.id ?? null, now) as { id: number };
+    const message = this.message(res.id)!;
+    this.emit("message.created", { message });
+
+    const invocations: Invocation[] = [];
+    const skipped: Skip[] = [];
+    for (const handle of mentions) {
+      const agent = this.agentByHandle(handle);
+      if (!agent) continue; // a person or an unknown word
+      const why = this.refuseInvocation(agent, ch, author, caller, parentInvocation);
+      if (why) {
+        skipped.push({ handle, reason: why });
+        continue;
+      }
+      invocations.push(this.createInvocation(agent, ch, message, author, (parentInvocation?.depth ?? 0) + 1));
+    }
+    return { message, invocations, skipped };
+  }
+
+  private refuseInvocation(agent: Agent, ch: Channel, author: Author, caller: Member, parent: Invocation | null): string | null {
+    if (agent.removed_at) return "агент удалён";
+    if (author.kind === "agent" && author.id === agent.id) return "агент не вызывает сам себя";
+    if (!ch.agent_ids.includes(agent.id)) return `агента нет в #${ch.name}: добавить его может только хозяин`;
+    if (!this.isActive(agent.owner_id)) return "хозяин агента отключён";
+    const byOwner = author.kind === "member" && caller.id === agent.owner_id;
+    if (agent.policy === "owner" && !byOwner) return "агент отвечает только хозяину";
+    if ((parent?.depth ?? 0) + 1 > MAX_CHAIN_DEPTH) return `цепочка агентов длиннее ${MAX_CHAIN_DEPTH}`;
+    if (!byOwner) {
+      const n = (
+        this.db
+          .query(`SELECT COUNT(*) n FROM invocations WHERE agent_id = ? AND created_at > ? AND NOT (requested_by_kind = 'member' AND requested_by_id = owner_id)`)
+          .get(agent.id, this.now() - 3600_000) as { n: number }
+      ).n;
+      if (n >= GUEST_CALLS_PER_HOUR) return `лимит ${GUEST_CALLS_PER_HOUR} вызовов в час не от хозяина`;
+    }
+    return null;
+  }
+
+  private createInvocation(agent: Agent, ch: Channel, message: Message, author: Author, depth: number): Invocation {
+    const inv: Invocation = {
+      id: id("inv"),
+      agent_id: agent.id,
+      owner_id: agent.owner_id,
+      channel_id: ch.id,
+      root_id: message.root_id ?? message.id,
+      message_id: message.id,
+      requested_by_kind: author.kind,
+      requested_by_id: author.id,
+      depth,
+      status: "queued",
+      error: null,
+      created_at: this.now(),
+      updated_at: this.now(),
+    };
+    this.db
+      .query(
+        `INSERT INTO invocations (id, agent_id, owner_id, channel_id, root_id, message_id, requested_by_kind, requested_by_id, depth, status, error, created_at, updated_at)
+         VALUES ($id, $agent_id, $owner_id, $channel_id, $root_id, $message_id, $requested_by_kind, $requested_by_id, $depth, $status, $error, $created_at, $updated_at)`,
+      )
+      .run(inv);
+    this.emit("invocation.updated", { invocation: inv });
+    return inv;
+  }
+
+  message(id: number): Message | null {
+    const r = this.db.query(`SELECT * FROM messages WHERE id = ?`).get(id) as MessageRow | null;
+    return r ? this.decode(r) : null;
+  }
+  private decode(r: MessageRow): Message {
+    return { ...r, mentions: JSON.parse(r.mentions), files: JSON.parse(r.files) };
+  }
+
+  /** Channel messages, newest last. `before` pages backwards by id. Includes thread replies when `withReplies`. */
+  messages(channel: string, opts: { before?: number; limit?: number; withReplies?: boolean } = {}): Message[] {
+    const ch = this.channelByName(channel) ?? this.channel(channel);
+    if (!ch) throw new RoomError(404, `no channel ${channel}`);
+    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+    const rows = this.db
+      .query(`SELECT * FROM messages WHERE channel_id = ? AND id < ? ${opts.withReplies ? "" : "AND root_id IS NULL"} ORDER BY id DESC LIMIT ?`)
+      .all(ch.id, opts.before ?? Number.MAX_SAFE_INTEGER, limit) as MessageRow[];
+    return rows.reverse().map((r) => this.decode(r));
+  }
+
+  /** A thread: the root message and its replies, oldest first. */
+  thread(rootId: number): Message[] {
+    const root = this.message(rootId);
+    if (!root) throw new RoomError(404, `no message ${rootId}`);
+    const top = root.root_id ?? root.id;
+    const rows = this.db.query(`SELECT * FROM messages WHERE id = ? OR root_id = ? ORDER BY id`).all(top, top) as MessageRow[];
+    return rows.map((r) => this.decode(r));
+  }
+
+  // ------------------------------------------------------------ invocations
+
+  invocation(id: string): Invocation | null {
+    return (this.db.query(`SELECT * FROM invocations WHERE id = ?`).get(id) as Invocation | null) ?? null;
+  }
+
+  /** Invocations waiting for this owner's bb (queued, or delivered but never started). */
+  pendingFor(owner: Member): Invocation[] {
+    return this.db.query(`SELECT * FROM invocations WHERE owner_id = ? AND status = 'queued' ORDER BY created_at`).all(owner.id) as Invocation[];
+  }
+
+  /** The owner's bb takes an invocation. Only one claim wins; repeats by the owner are idempotent. */
+  claimInvocation(owner: Member, invocationId: string): { invocation: Invocation; claimed: boolean } {
+    const inv = this.invocation(invocationId);
+    if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
+    if (inv.owner_id !== owner.id) throw new RoomError(403, "not your agent's invocation");
+    const r = this.db.query(`UPDATE invocations SET status = 'delivered', updated_at = ? WHERE id = ? AND status = 'queued'`).run(this.now(), inv.id);
+    const fresh = this.invocation(inv.id)!;
+    if (r.changes) this.emit("invocation.updated", { invocation: fresh });
+    return { invocation: fresh, claimed: r.changes > 0 };
+  }
+
+  setInvocationStatus(owner: Member, invocationId: string, status: InvocationStatus, error?: string | null): Invocation {
+    const inv = this.invocation(invocationId);
+    if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
+    if (inv.owner_id !== owner.id) throw new RoomError(403, "not your agent's invocation");
+    if (!["queued", "delivered", "running", "done", "failed"].includes(status)) throw new RoomError(400, `bad status ${status}`);
+    this.db.query(`UPDATE invocations SET status = ?, error = ?, updated_at = ? WHERE id = ?`).run(status, error?.slice(0, 2000) ?? null, this.now(), inv.id);
+    const fresh = this.invocation(inv.id)!;
+    this.emit("invocation.updated", { invocation: fresh });
+    return fresh;
+  }
+
+  invocationsForRoot(rootId: number): Invocation[] {
+    return this.db.query(`SELECT * FROM invocations WHERE root_id = ? ORDER BY created_at`).all(rootId) as Invocation[];
+  }
+
+  recentInvocations(limit = 200): Invocation[] {
+    return this.db.query(`SELECT * FROM invocations ORDER BY created_at DESC LIMIT ?`).all(limit) as Invocation[];
+  }
+
+  // ------------------------------------------------------------ events
+
+  emit(type: string, payload: unknown): RoomEvent {
+    const created_at = this.now();
+    const r = this.db.query(`INSERT INTO events (type, payload, created_at) VALUES (?, ?, ?) RETURNING id`).get(type, JSON.stringify(payload), created_at) as { id: number };
+    const e = { id: r.id, type, payload, created_at };
+    try {
+      this.onEvent(e);
+    } catch {
+      // fan-out failures never undo a committed change
+    }
+    return e;
+  }
+
+  lastEventId(): number {
+    return ((this.db.query(`SELECT MAX(id) id FROM events`).get() as { id: number | null }).id ?? 0) as number;
+  }
+
+  /** Events after `since`, oldest first; `more` tells the client to page again. */
+  eventsSince(since: number, limit = 1000): { events: RoomEvent[]; more: boolean } {
+    const rows = this.db.query(`SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?`).all(since, limit + 1) as { id: number; type: string; payload: string; created_at: number }[];
+    const more = rows.length > limit;
+    return { events: rows.slice(0, limit).map((r) => ({ ...r, payload: JSON.parse(r.payload) })), more };
+  }
+
+  /** Daily backup: a consistent copy of the database. */
+  backupTo(path: string) {
+    this.db.exec(`VACUUM INTO '${path.replace(/'/g, "''")}'`);
+  }
+}

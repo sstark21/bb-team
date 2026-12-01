@@ -1,0 +1,9 @@
+# Copy to config.yml on the host and put the tunnel's credentials in creds.json.
+# Only the API, the WebSocket and the health check go out.
+tunnel: <tunnel-uuid>
+credentials-file: /etc/cloudflared/creds.json
+ingress:
+  - hostname: team.kotproject.dev
+    path: ^/(api/.*|healthz)$
+    service: http://team:8787
+  - service: http_status:404

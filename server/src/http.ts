@@ -1,0 +1,227 @@
+// HTTP + WebSocket front of the room (Bun.serve).
+//
+// REST under /api with `Authorization: Bearer <member token>`; WebSocket at
+// /api/ws authenticates with its first message {type:"auth", token, since}
+// so the token never lands in a URL or proxy log.
+import { createHash } from "node:crypto";
+import { mkdirSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import type { Server, ServerWebSocket } from "bun";
+import { MIN_PLUGIN_VERSION, Room, RoomError, SERVER_VERSION, type Member, type RoomEvent } from "./room";
+
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const REPLAY_LIMIT = 2000;
+
+type WsData = { member: Member | null; authTimer: ReturnType<typeof setTimeout> | null };
+
+export type RoomServer = { server: Server<WsData>; url: string; stop: () => void; online: () => string[] };
+
+export function filePath(dataDir: string, sha: string) {
+  return join(dataDir, "files", sha.slice(0, 2), sha);
+}
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+const bearer = (req: Request) => req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? null;
+const num = (v: string | null) => (v && /^\d+$/.test(v) ? Number(v) : undefined);
+
+export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void }): RoomServer {
+  const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
+  mkdirSync(join(opts.dataDir, "files"), { recursive: true });
+  const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
+
+  const online = () => [...sockets.entries()].filter(([, s]) => s.size > 0).map(([id]) => id);
+  const sendAll = (msg: unknown) => {
+    const text = JSON.stringify(msg);
+    for (const set of sockets.values()) for (const ws of set) ws.send(text);
+  };
+  const presence = () => sendAll({ type: "presence", online: online() });
+  const closeMember = (memberId: string, reason: string) => {
+    for (const ws of sockets.get(memberId) ?? []) ws.close(4001, reason);
+  };
+
+  room.onEvent = (e: RoomEvent) => {
+    sendAll({ type: "event", event: e });
+    if (e.type === "member.updated") {
+      const m = (e.payload as { member: Member }).member;
+      if (m.revoked_at) closeMember(m.id, "revoked");
+    }
+  };
+
+  // A member revoked by `team-admin` (another process) loses live sockets within 2 s.
+  const sweep = setInterval(() => {
+    for (const id of sockets.keys()) if (!room.isActive(id)) closeMember(id, "revoked");
+  }, 2000);
+  // Keeps Cloudflare and NATs from idling the connection out.
+  const ping = setInterval(() => sendAll({ type: "ping", at: Date.now() }), 30_000);
+
+  const state = (me: Member) => ({
+    me,
+    server: { version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION },
+    channels: room.channels(),
+    members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: online().includes(m.id) })),
+    agents: room.agents(),
+    last_event_id: room.lastEventId(),
+  });
+
+  async function api(req: Request, url: URL, me: Member): Promise<Response> {
+    const p = url.pathname;
+    const m = req.method;
+    const body = async () => {
+      try {
+        return (await req.json()) as Record<string, unknown>;
+      } catch {
+        throw new RoomError(400, "body must be JSON");
+      }
+    };
+    let mm: RegExpMatchArray | null;
+
+    if (m === "GET" && p === "/api/me") return json({ me, server: { version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION } });
+    if (m === "GET" && p === "/api/state") return json(state(me));
+    if (m === "GET" && p === "/api/events") {
+      const since = num(url.searchParams.get("since")) ?? 0;
+      const limit = Math.min(num(url.searchParams.get("limit")) ?? 500, REPLAY_LIMIT);
+      return json({ ...room.eventsSince(since, limit), last_event_id: room.lastEventId() });
+    }
+    if (m === "GET" && p === "/api/messages") {
+      const channel = url.searchParams.get("channel") ?? "general";
+      return json({ messages: room.messages(channel, { before: num(url.searchParams.get("before")), limit: num(url.searchParams.get("limit")), withReplies: url.searchParams.get("replies") === "1" }) });
+    }
+    if (m === "GET" && (mm = p.match(/^\/api\/threads\/(\d+)$/))) {
+      const id = Number(mm[1]);
+      return json({ messages: room.thread(id), invocations: room.invocationsForRoot(id) });
+    }
+    if (m === "POST" && p === "/api/messages") {
+      const b = await body();
+      const res = room.postMessage(me, {
+        channel: String(b.channel ?? "general"),
+        text: String(b.text ?? ""),
+        root_id: typeof b.root_id === "number" ? b.root_id : null,
+        file_ids: Array.isArray(b.file_ids) ? b.file_ids.map(String) : [],
+        as_agent: typeof b.as_agent === "string" ? b.as_agent : null,
+        invocation_id: typeof b.invocation_id === "string" ? b.invocation_id : null,
+      });
+      return json(res, 201);
+    }
+    if (m === "POST" && p === "/api/files") {
+      const len = Number(req.headers.get("content-length") ?? "0");
+      if (len > MAX_FILE_BYTES) throw new RoomError(413, `file is larger than ${MAX_FILE_BYTES / 1024 / 1024} MB`);
+      const buf = new Uint8Array(await req.arrayBuffer());
+      if (!buf.length) throw new RoomError(400, "empty file");
+      if (buf.length > MAX_FILE_BYTES) throw new RoomError(413, "file too large");
+      const sha = createHash("sha256").update(buf).digest("hex");
+      const path = filePath(opts.dataDir, sha);
+      if (!existsSync(path)) {
+        mkdirSync(join(opts.dataDir, "files", sha.slice(0, 2)), { recursive: true });
+        await Bun.write(path, buf);
+      }
+      const name = decodeURIComponent(req.headers.get("x-file-name") ?? "file");
+      const file = room.addFile(me, { sha256: sha, name, mime: req.headers.get("content-type") ?? "application/octet-stream", size: buf.length });
+      return json({ file }, 201);
+    }
+    if (m === "GET" && (mm = p.match(/^\/api\/files\/(f_[0-9a-f]+)$/))) {
+      const f = room.file(mm[1]!);
+      if (!f) throw new RoomError(404, "no file");
+      return new Response(Bun.file(filePath(opts.dataDir, f.sha256)), {
+        headers: { "content-type": f.mime, "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`, "x-content-type-options": "nosniff" },
+      });
+    }
+    if (m === "POST" && p === "/api/agents") {
+      const b = await body();
+      return json({ agent: room.addAgent(me, String(b.handle ?? ""), String(b.title ?? "")) }, 201);
+    }
+    if ((mm = p.match(/^\/api\/agents\/([a-z0-9_.-]+)$/))) {
+      if (m === "PATCH") {
+        const b = await body();
+        return json({ agent: room.updateAgent(me, mm[1]!, { title: typeof b.title === "string" ? b.title : undefined, policy: b.policy as "all" | "owner" | undefined }) });
+      }
+      if (m === "DELETE") return json({ agent: room.removeAgent(me, mm[1]!) });
+    }
+    if ((mm = p.match(/^\/api\/channels\/([a-z0-9_.-]+)\/agents\/([a-z0-9_.-]+)$/)) && (m === "PUT" || m === "DELETE")) {
+      return json({ channel: room.setChannelAgent(me, mm[1]!, mm[2]!, m === "PUT") });
+    }
+    if (m === "GET" && p === "/api/invocations/pending") return json({ invocations: room.pendingFor(me) });
+    if (m === "GET" && p === "/api/invocations") return json({ invocations: room.recentInvocations() });
+    if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/claim$/))) return json(room.claimInvocation(me, mm[1]!));
+    if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/status$/))) {
+      const b = await body();
+      return json({ invocation: room.setInvocationStatus(me, mm[1]!, b.status as never, typeof b.error === "string" ? b.error : null) });
+    }
+    throw new RoomError(404, `no route ${m} ${p}`);
+  }
+
+  const server = Bun.serve<WsData>({
+    port: opts.port,
+    hostname: opts.hostname ?? "0.0.0.0",
+    maxRequestBodySize: MAX_FILE_BYTES + 1024 * 1024,
+    async fetch(req, srv) {
+      const url = new URL(req.url);
+      if (url.pathname === "/healthz") return json({ ok: true, version: SERVER_VERSION });
+      if (url.pathname === "/api/ws") {
+        if (srv.upgrade(req, { data: { member: null, authTimer: null } })) return undefined;
+        return json({ error: "websocket upgrade expected" }, 400);
+      }
+      if (!url.pathname.startsWith("/api/")) return json({ error: "not found" }, 404);
+      const me = room.authenticate(bearer(req));
+      if (!me) return json({ error: "unauthorized" }, 401);
+      try {
+        return await api(req, url, me);
+      } catch (e) {
+        if (e instanceof RoomError) return json({ error: e.message }, e.status);
+        log(`500 ${req.method} ${url.pathname}: ${e instanceof Error ? e.stack : String(e)}`);
+        return json({ error: "internal error" }, 500);
+      }
+    },
+    websocket: {
+      idleTimeout: 120,
+      open(ws) {
+        ws.data.authTimer = setTimeout(() => ws.close(4001, "auth timeout"), 10_000);
+      },
+      message(ws, raw) {
+        let msg: { type?: string; token?: string; since?: number };
+        try {
+          msg = JSON.parse(String(raw));
+        } catch {
+          return ws.close(4000, "bad json");
+        }
+        if (!ws.data.member) {
+          if (msg.type !== "auth") return ws.close(4001, "auth first");
+          const me = room.authenticate(msg.token);
+          if (!me) return ws.close(4001, "unauthorized");
+          if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
+          ws.data.member = me;
+          if (!sockets.has(me.id)) sockets.set(me.id, new Set());
+          sockets.get(me.id)!.add(ws);
+          const since = typeof msg.since === "number" ? msg.since : room.lastEventId();
+          const { events, more } = room.eventsSince(since, REPLAY_LIMIT);
+          ws.send(JSON.stringify({ type: "ready", me, server: { version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION }, last_event_id: room.lastEventId() }));
+          if (more) ws.send(JSON.stringify({ type: "reset", reason: `more than ${REPLAY_LIMIT} events missed` }));
+          else for (const e of events) ws.send(JSON.stringify({ type: "event", event: e }));
+          ws.send(JSON.stringify({ type: "invocations", invocations: room.pendingFor(me) }));
+          presence();
+          log(`ws auth ${me.name} since ${since} replay ${events.length}${more ? "+" : ""}`);
+          return;
+        }
+        if (msg.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
+      },
+      close(ws) {
+        if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
+        const me = ws.data.member;
+        if (!me) return;
+        sockets.get(me.id)?.delete(ws);
+        if (!sockets.get(me.id)?.size) sockets.delete(me.id);
+        presence();
+      },
+    },
+  });
+
+  return {
+    server,
+    url: `http://${server.hostname === "0.0.0.0" ? "127.0.0.1" : server.hostname}:${server.port}`,
+    online,
+    stop: () => {
+      clearInterval(sweep);
+      clearInterval(ping);
+      server.stop(true);
+    },
+  };
+}

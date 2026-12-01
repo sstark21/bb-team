@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# team-admin: run on the host next to compose.yml. Members, channels, backups.
+#   team-admin member add <name> [--env]   new member; prints TEAM_URL/TEAM_TOKEN once
+#   team-admin member list | revoke <name> | rotate <name> [--env]
+#   team-admin channel add <name> [topic] | channel list
+#   team-admin agents
+#   team-admin backup                      run the daily backup now
+#   team-admin status                      container, health, last backups
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+[ -f "$HERE/.env" ] || touch "$HERE/.env"
+COMPOSE=(docker compose --project-directory "$HERE" -f "$HERE/compose.yml" --env-file "$HERE/.env")
+if [ "${1:-}" = "status" ]; then
+  "${COMPOSE[@]}" ps
+  port="$(grep -E '^TEAM_PORT=' "$HERE/.env" | cut -d= -f2)"
+  curl -sS --max-time 5 "http://127.0.0.1:${port:-8790}/healthz" && echo
+  ls -1t "$HERE/../backups" 2>/dev/null | grep sqlite | head -3
+  exit 0
+fi
+exec "${COMPOSE[@]}" exec -T team bun src/admin.ts "$@"

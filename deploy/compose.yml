@@ -1,0 +1,35 @@
+# bb-team room on the VPS. Separate from bb-n8n-task-hub: own compose project,
+# own network, own tunnel, own data. Nothing listens on a public interface:
+#   team         127.0.0.1:${TEAM_PORT} only (health checks over ssh)
+#   cloudflared  outbound tunnel; tunnel/config.yml passes only /api/* and /healthz (profile "tunnel")
+name: bb-team
+
+services:
+  team:
+    build: ../server
+    image: bb-team/room:local
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:${TEAM_PORT:-8790}:8787"
+    volumes:
+      - ../data:/data
+      - ../backups:/backups
+    environment:
+      TEAM_PUBLIC_URL: ${TEAM_PUBLIC_URL:-https://team.kotproject.dev}
+      # hour (UTC) after which the daily backup runs
+      TEAM_BACKUP_HOUR: ${TEAM_BACKUP_HOUR:-1}
+    networks: [team]
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.10.6
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: ["--config", "/etc/cloudflared/config.yml", "--no-autoupdate", "tunnel", "run"]
+    volumes:
+      - ./tunnel:/etc/cloudflared:ro
+    networks: [team]
+    depends_on: [team]
+
+networks:
+  team:
