@@ -50,11 +50,30 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
     setFiles((prev) => [...prev, ...out].slice(0, 10));
   };
 
+  /** `/linear [TEAM] [title]` in a thread: the thread's first message becomes a Linear issue. */
+  const linearCommand = async (args: string) => {
+    if (rootId === null) throw new Error("/linear работает в ветке (задача из её первого сообщения); в канале — кнопка «→ Linear» у сообщения");
+    const draft = await rpc.call("issueDraft", { messageId: rootId });
+    const [first, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+    const byKey = first ? draft.teams.find((t) => t.key.toLowerCase() === first.toLowerCase()) : undefined;
+    const title = (byKey ? rest : [first, ...rest]).filter(Boolean).join(" ") || draft.title;
+    const teamId = byKey?.id ?? draft.teamId;
+    if (!teamId) throw new Error("нет команды Linear: /linear КЛЮЧ заголовок");
+    const r = await rpc.call("createIssue", { messageId: rootId, teamId, title, description: draft.description });
+    setText("");
+    setNote({ text: `создана ${r.identifier}`, bad: false });
+  };
+
   const send = async () => {
     if (busy || (!text.trim() && !files.length)) return;
     setBusy(true);
     setNote(null);
     try {
+      const cmd = text.trim().match(/^\/linear(?:\s+([\s\S]*))?$/);
+      if (cmd && !files.length) {
+        await linearCommand(cmd[1] ?? "");
+        return;
+      }
       const r = await rpc.call("post", { channel, text, rootId, files: files.map(({ name, mime, dataBase64 }) => ({ name, mime, dataBase64 })) });
       setText("");
       setFiles([]);

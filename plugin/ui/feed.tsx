@@ -1,7 +1,8 @@
 // Messages: file chips, one message, the feed.
 import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@get-bb/plugin-sdk/app";
-import type { PageInvocation, PageMessage } from "../server";
+import type { PageCardData, PageInvocation, PageMessage } from "../server";
+import { IssueDialog, LinkCards } from "./cards";
 import { day, invocationText, plural, sizeText, time, type FileMeta, type Rpc } from "./common";
 
 const fileCache = new Map<string, Promise<{ name: string; mime: string; dataBase64: string }>>();
@@ -58,11 +59,12 @@ function FileChip({ f, rpc }: { f: FileMeta; rpc: Rpc }) {
 
 // ------------------------------------------------------------------ messages
 
-function Avatar({ name, agent }: { name: string; agent: boolean }) {
+function Avatar({ name, kind }: { name: string; kind: PageMessage["author_kind"] }) {
   const letter = name.replace(/^@/, "").slice(0, 1).toUpperCase();
+  const cls = kind === "agent" ? "bg-primary/15 text-primary" : kind === "app" ? "bg-violet-500/15 text-violet-700 dark:text-violet-300" : "bg-muted text-foreground";
   return (
-    <div className={`flex size-8 shrink-0 items-center justify-center rounded-md text-sm font-semibold ${agent ? "bg-primary/15 text-primary" : "bg-muted text-foreground"}`} aria-hidden>
-      {agent ? "✦" : letter}
+    <div className={`flex size-8 shrink-0 items-center justify-center rounded-md text-sm font-semibold ${cls}`} aria-hidden>
+      {kind === "agent" ? "✦" : kind === "app" ? "◇" : letter}
     </div>
   );
 }
@@ -91,31 +93,42 @@ export function MessageView({
   m,
   rpc,
   invocations,
+  cards,
   onOpenThread,
   compact,
 }: {
   m: PageMessage;
   rpc: Rpc;
   invocations: PageInvocation[];
+  cards: Record<string, PageCardData>;
   onOpenThread?: (id: number) => void;
   compact?: boolean;
 }) {
   const agent = m.author_kind === "agent";
+  const [issue, setIssue] = useState(false);
   return (
     <div className="group flex gap-3 rounded-md px-2 py-1.5 hover:bg-muted/40">
-      <Avatar name={m.author} agent={agent} />
+      <Avatar name={m.author} kind={m.author_kind} />
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline gap-2">
           <span className="text-sm font-semibold">{m.author}</span>
           {agent ? <span className="rounded bg-primary/10 px-1 text-[10px] uppercase tracking-wide text-primary">агент</span> : null}
+          {m.author_kind === "app" ? <span className="rounded bg-violet-500/10 px-1 text-[10px] uppercase tracking-wide text-violet-700 dark:text-violet-300">интеграция</span> : null}
           <span className="text-xs text-muted-foreground">{time(m.created_at)}</span>
-          {onOpenThread && !compact ? (
-            <button type="button" onClick={() => onOpenThread(m.id)} className="ml-auto hidden text-xs text-muted-foreground hover:text-foreground group-hover:block">
-              ответить в ветке
+          <span className="ml-auto hidden items-baseline gap-3 group-hover:flex">
+            <button type="button" onClick={() => setIssue(true)} className="text-xs text-muted-foreground hover:text-foreground" title="Создать задачу Linear из этого сообщения (вашим ключом Linear)">
+              → Linear
             </button>
-          ) : null}
+            {onOpenThread && !compact ? (
+              <button type="button" onClick={() => onOpenThread(m.id)} className="text-xs text-muted-foreground hover:text-foreground">
+                ответить в ветке
+              </button>
+            ) : null}
+          </span>
         </div>
+        {issue ? <IssueDialog rpc={rpc} messageId={m.id} onClose={() => setIssue(false)} /> : null}
         {m.text ? <Markdown content={m.text} className="text-sm [overflow-wrap:anywhere]" /> : null}
+        <LinkCards refs={m.refs} cards={cards} />
         {m.files.length ? (
           <div className="mt-1 flex flex-wrap gap-2">
             {m.files.map((f) => (
@@ -146,7 +159,19 @@ export function MessageView({
   );
 }
 
-export function Feed({ messages, invocations, rpc, onOpenThread }: { messages: PageMessage[]; invocations: PageInvocation[]; rpc: Rpc; onOpenThread?: (id: number) => void }) {
+export function Feed({
+  messages,
+  invocations,
+  cards,
+  rpc,
+  onOpenThread,
+}: {
+  messages: PageMessage[];
+  invocations: PageInvocation[];
+  cards: Record<string, PageCardData>;
+  rpc: Rpc;
+  onOpenThread?: (id: number) => void;
+}) {
   const end = useRef<HTMLDivElement>(null);
   const last = messages.at(-1)?.id ?? 0;
   useEffect(() => {
@@ -169,7 +194,7 @@ export function Feed({ messages, invocations, rpc, onOpenThread }: { messages: P
                 <div className="h-px flex-1 bg-border" />
               </div>
             ) : null}
-            <MessageView m={m} rpc={rpc} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} />
+            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} />
           </div>
         );
       })}

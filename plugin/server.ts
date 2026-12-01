@@ -43,9 +43,15 @@ import {
   type RoomEvent,
   type ServerInfo,
   type Agent,
+  EMPTY_INTEGRATIONS,
+  integrationsSchema,
+  type Integrations,
 } from "./lib/client";
+import { findRefs, MAX_REFS_PER_MESSAGE } from "./lib/refs";
 import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/runs";
 import { findTurn, type TurnEvent } from "./lib/turns";
+import { issueDraft, issueReply } from "./lib/issue";
+import { linkData, pageCard, Unfurler, type GithubAuth, type PageCard } from "./lib/unfurl";
 
 export const PLUGIN_VERSION: string = pkg.version;
 export const TEAM_DIR = join(homedir(), ".bb", "plugins", "team");
@@ -63,7 +69,32 @@ const localAgentSchema = z.object({
   reasoning: z.string().nullable(),
   permission: z.enum(["accept-edits", "auto", "full"]).nullable(),
 });
-export const pageMessageSchema = messageSchema.extend({ author: z.string(), reply_count: z.number(), last_reply_at: z.number().nullable() });
+/** Keys of the GitHub and Linear refs in the text (cards come separately, keyed the same way). */
+export const pageMessageSchema = messageSchema.extend({ author: z.string(), reply_count: z.number(), last_reply_at: z.number().nullable(), refs: z.array(z.string()) });
+export const pageCardSchema = z.object({
+  key: z.string(),
+  kind: z.enum(["pr", "issue", "commit", "linear"]),
+  status: z.enum(["ok", "no_access", "error", "unconfigured"]),
+  error: z.string().nullable(),
+  url: z.string().nullable(),
+  label: z.string(),
+  title: z.string().nullable(),
+  state: z.string().nullable(),
+  tone: z.enum(["open", "progress", "done", "merged", "closed", "draft", "neutral"]).nullable(),
+  author: z.string().nullable(),
+  assignee: z.string().nullable(),
+  ci: z.enum(["success", "failure", "pending"]).nullable(),
+  ci_failed: z.array(z.string()),
+  private: z.boolean(),
+  repo: z.string().nullable(),
+  team: z.string().nullable(),
+  project: z.string().nullable(),
+  labels: z.array(z.string()),
+  branch: z.string().nullable(),
+  priority: z.string().nullable(),
+  fetched_at: z.number(),
+}) satisfies z.ZodType<PageCard>;
+const cardsSchema = z.record(z.string(), pageCardSchema);
 export const pageInvocationSchema = invocationSchema
   .pick({ id: true, agent_id: true, owner_id: true, root_id: true, message_id: true, status: true, error: true, created_at: true, updated_at: true })
   .extend({ agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean() });
@@ -80,7 +111,11 @@ export const teamStateSchema = z.object({
   channel: z.string(),
   messages: z.array(pageMessageSchema),
   invocations: z.array(pageInvocationSchema),
+  cards: cardsSchema,
+  /** Whether this person can turn a message into a Linear issue (has LINEAR_API_KEY). */
+  linear: z.boolean(),
 });
+export type PageCardData = z.infer<typeof pageCardSchema>;
 export type PageMessage = z.infer<typeof pageMessageSchema>;
 export type PageInvocation = z.infer<typeof pageInvocationSchema>;
 export type TeamState = z.infer<typeof teamStateSchema>;
@@ -90,7 +125,15 @@ const message = z.object({ message: z.string() });
 export const rpcContract = defineRpcContract({
   state: { input: z.object({ channel: z.string().optional() }).strict(), output: teamStateSchema },
   unread: { input: z.object({}).strict(), output: z.object({ total: z.number() }) },
-  thread: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ messages: z.array(pageMessageSchema), invocations: z.array(pageInvocationSchema) }) },
+  thread: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ messages: z.array(pageMessageSchema), invocations: z.array(pageInvocationSchema), cards: cardsSchema }) },
+  issueDraft: {
+    input: z.object({ messageId: z.number().int() }).strict(),
+    output: z.object({ teams: z.array(z.object({ id: z.string(), key: z.string(), name: z.string() })), teamId: z.string().nullable(), title: z.string(), description: z.string() }),
+  },
+  createIssue: {
+    input: z.object({ messageId: z.number().int(), teamId: z.string().min(1).max(100), title: z.string().trim().min(1).max(255), description: z.string().max(20_000) }).strict(),
+    output: z.object({ identifier: z.string(), url: z.string(), replyId: z.number().nullable() }),
+  },
   post: {
     input: z.object({ channel: z.string(), text: z.string().max(20_000), rootId: z.number().int().nullable().optional(), files: z.array(fileIn).max(10).optional() }).strict(),
     output: z.object({ messageId: z.number(), skipped: z.array(z.object({ handle: z.string(), reason: z.string() })), invoked: z.array(z.string()) }),
@@ -150,8 +193,8 @@ function loadPresets(): Promise<Record<string, PresetDef>> {
 const refuse = (code: "conflict" | "forbidden" | "invalid" | "not_found", message: string) => new Refusal({ code, message });
 const asRefusal = (e: unknown) => (e instanceof RoomHttpError && e.permanent ? refuse(e.status === 404 ? "not_found" : e.status === 403 ? "forbidden" : e.status === 409 ? "conflict" : "invalid", e.message) : e);
 
-type MsgRow = Omit<Message, "mentions" | "files" | "final"> & { mentions: string; files: string };
-type Snapshot = { me: Member | null; server: ServerInfo | null; channels: Channel[]; members: MemberRow[]; agents: Agent[] };
+type MsgRow = Omit<Message, "mentions" | "files" | "final" | "meta"> & { mentions: string; files: string; meta: string | null };
+type Snapshot = { me: Member | null; server: ServerInfo | null; channels: Channel[]; members: MemberRow[]; agents: Agent[]; integrations?: Integrations };
 
 export default function teamPlugin(bb: BbPluginApi) {
   const db = bb.storage.database();
@@ -174,6 +217,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     `CREATE TABLE seat (id TEXT NOT NULL)`,
     `INSERT INTO seat (id) VALUES (lower(hex(randomblob(12))))`,
     `ALTER TABLE runs ADD COLUMN note TEXT`,
+    `ALTER TABLE messages ADD COLUMN meta TEXT`,
   ]);
   /** This bb install's id in the room: which seat took a call. */
   const seat = (db.prepare(`SELECT id FROM seat LIMIT 1`).get() as { id: string }).id;
@@ -183,6 +227,11 @@ export default function teamPlugin(bb: BbPluginApi) {
   const config = () => {
     const env = readEnvFile(ENV_FILE);
     return env.TEAM_URL && env.TEAM_TOKEN ? { url: env.TEAM_URL.replace(/\/+$/, ""), token: env.TEAM_TOKEN } : null;
+  };
+  /** Personal GitHub and Linear credentials (optional) live in the same team.env. */
+  const integrationEnv = () => {
+    const env = readEnvFile(ENV_FILE);
+    return { github: env.GITHUB_TOKEN?.trim() || null, linear: env.LINEAR_API_KEY?.trim() || null };
   };
   let client: RoomClient | null = null;
   let conn: RoomConnection | null = null;
@@ -220,14 +269,14 @@ export default function teamPlugin(bb: BbPluginApi) {
     await bb.storage.kv.set("cursor", cursor);
   };
 
-  const decode = (r: MsgRow): Message => ({ ...r, mentions: JSON.parse(r.mentions), files: JSON.parse(r.files) });
+  const decode = (r: MsgRow): Message => ({ ...r, mentions: JSON.parse(r.mentions), files: JSON.parse(r.files), meta: r.meta ? JSON.parse(r.meta) : null });
   const upsertMessage = (m: Message) =>
     db
       .prepare(
-        `INSERT INTO messages (id, channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET text = excluded.text, mentions = excluded.mentions, files = excluded.files`,
+        `INSERT INTO messages (id, channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET text = excluded.text, mentions = excluded.mentions, files = excluded.files, meta = excluded.meta`,
       )
-      .run(m.id, m.channel_id, m.root_id, m.author_kind, m.author_id, m.text, JSON.stringify(m.mentions), JSON.stringify(m.files), m.invocation_id, m.created_at);
+      .run(m.id, m.channel_id, m.root_id, m.author_kind, m.author_id, m.text, JSON.stringify(m.mentions), JSON.stringify(m.files), m.invocation_id, m.meta ? JSON.stringify(m.meta) : null, m.created_at);
   const upsertInvocation = (i: Invocation) =>
     db
       .prepare(`INSERT INTO invocations (id, root_id, owner_id, status, json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, json = excluded.json, updated_at = excluded.updated_at WHERE excluded.updated_at >= invocations.updated_at`)
@@ -333,7 +382,57 @@ export default function teamPlugin(bb: BbPluginApi) {
     },
   };
 
+  // ---------------------------------------------------------------- GitHub and Linear cards
+
+  /** GITHUB_TOKEN from team.env, else the token of the gh CLI (cached 10 min), else anonymous. */
+  let ghCache: { auth: GithubAuth; at: number } | null = null;
+  const ghToken = (): Promise<string | null> =>
+    new Promise((ok) => {
+      const tryAt = (bins: string[]) => {
+        const [bin, ...rest] = bins;
+        if (!bin) return ok(null);
+        execFile(bin, ["auth", "token"], { timeout: 5000 }, (error, stdout) => (error ? tryAt(rest) : ok(stdout.trim() || null)));
+      };
+      tryAt(["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]);
+    });
+  async function githubAuth(): Promise<GithubAuth> {
+    const fromEnv = integrationEnv().github;
+    if (fromEnv) return { token: fromEnv, source: "team.env" };
+    if (ghCache && Date.now() - ghCache.at < 10 * 60_000) return ghCache.auth;
+    const token = await ghToken();
+    ghCache = { auth: token ? { token, source: "gh" } : { token: null, source: "none" }, at: Date.now() };
+    return ghCache.auth;
+  }
+  const unfurler = new Unfurler({ db, github: githubAuth, linearKey: () => integrationEnv().linear, log });
+  unfurler.prune();
+  const integrations = () => snap.integrations ?? EMPTY_INTEGRATIONS;
+  /** Team keys a bare FE-123 may use: this person's Linear teams and the room's routed and shared ones. */
+  const linearKeys = () =>
+    new Set([
+      ...unfurler.linearTeamKeysCached(),
+      ...integrations().linear_routes.filter((r) => r.kind === "team").map((r) => r.key),
+      ...integrations().shared.filter((x) => x.kind === "linear").map((x) => x.key),
+    ]);
+  /** Integration messages carry their own text; their links are not unfurled again. */
+  const refsOf = (m: Message, keys = linearKeys()) => (m.author_kind === "app" ? [] : findRefs(m.text, keys));
+  /** Cards known for these messages; stale or missing ones are read in the background and the page is told. */
+  function cardsFor(messages: Message[]): Record<string, PageCard> {
+    const keys = linearKeys();
+    const refs = messages.flatMap((m) => refsOf(m, keys).map((r) => r.key));
+    if (!refs.length) return {};
+    unfurler.refresh(refs, changed);
+    return Object.fromEntries([...unfurler.cached(refs)].map(([k, c]) => [k, pageCard(c)]));
+  }
+
   const runs = new Runs({
+    links: async (messages, mode) => {
+      const keys = linearKeys();
+      const seen = new Set<string>();
+      const refs = messages.flatMap((m) => refsOf(m, keys)).filter((r) => !seen.has(r.key) && !!seen.add(r.key)).slice(-2 * MAX_REFS_PER_MESSAGE);
+      if (!refs.length) return [];
+      const cards = await unfurler.resolve(refs);
+      return cards.map((c) => linkData(c, { guest: mode === "guest", integrations: integrations() }));
+    },
     db,
     room: () => client,
     threads,
@@ -361,7 +460,7 @@ export default function teamPlugin(bb: BbPluginApi) {
   async function resync() {
     if (!client) return;
     const st = await client.state();
-    snap = { me: st.me, server: st.server, channels: st.channels, members: st.members, agents: st.agents };
+    snap = { me: st.me, server: st.server, channels: st.channels, members: st.members, agents: st.agents, integrations: st.integrations ?? EMPTY_INTEGRATIONS };
     online = st.members.filter((m) => m.online).map((m) => m.id);
     for (const ch of st.channels) {
       const { messages } = await client.messages(ch.name, { limit: 500, replies: true });
@@ -382,9 +481,17 @@ export default function teamPlugin(bb: BbPluginApi) {
   async function applyEvent(e: RoomEvent) {
     if (e.id <= cursor) return;
     switch (e.type) {
-      case "message.created":
-        upsertMessage(e.payload.message);
-        await maybePush(e.payload.message);
+      case "message.created": {
+        const m = e.payload.message;
+        upsertMessage(m);
+        // a Linear event about FE-12: the card of FE-12 is read again next time it is shown
+        if (m.author_kind === "app" && m.meta?.linear) unfurler.invalidate(`lin:${m.meta.linear.identifier}`);
+        await maybePush(m);
+        break;
+      }
+      case "integrations.updated":
+        snap.integrations = integrationsSchema.parse(e.payload.integrations);
+        await saveSnap();
         break;
       case "invocation.updated":
         upsertInvocation(e.payload.invocation);
@@ -505,6 +612,8 @@ export default function teamPlugin(bb: BbPluginApi) {
   async function connect() {
     conn?.stop();
     conn = null;
+    ghCache = null; // team.env may have new credentials
+    unfurler.invalidateFailures();
     const cfg = config();
     if (!cfg) {
       client = null;
@@ -546,13 +655,14 @@ export default function teamPlugin(bb: BbPluginApi) {
         log("connect", `online as ${info.me.name}, cursor ${cursor}, server last ${info.last_event_id}`);
         try {
           const st = await client!.state(); // presence and directory may have changed while we were away
-          snap = { ...snap, channels: st.channels, members: st.members, agents: st.agents };
+          snap = { ...snap, channels: st.channels, members: st.members, agents: st.agents, integrations: st.integrations ?? EMPTY_INTEGRATIONS };
           online = st.members.filter((m) => m.online).map((m) => m.id);
           await saveSnap();
         } catch (e) {
           log("warn", `state after connect: ${errText(e)}`);
         }
         void runs.recover();
+        void unfurler.linearTeams().then(changed); // team keys for bare FE-123
         changed();
       },
       onReset: async () => {
@@ -602,7 +712,13 @@ export default function teamPlugin(bb: BbPluginApi) {
 
   // ---------------------------------------------------------------- page RPC
 
-  const pageMessage = (m: Message, replies?: { n: number; last: number | null }): PageMessage => ({ ...m, author: authorOf(m), reply_count: replies?.n ?? 0, last_reply_at: replies?.last ?? null });
+  const pageMessage = (m: Message, replies?: { n: number; last: number | null }, keys = linearKeys()): PageMessage => ({
+    ...m,
+    author: authorOf(m),
+    reply_count: replies?.n ?? 0,
+    last_reply_at: replies?.last ?? null,
+    refs: refsOf(m, keys).map((r) => r.key),
+  });
   const pageInvocation = (i: Invocation): PageInvocation => ({
     id: i.id,
     agent_id: i.agent_id,
@@ -629,18 +745,86 @@ export default function teamPlugin(bb: BbPluginApi) {
     return client;
   };
 
+  /** A message from the local mirror, or from the room if it is not mirrored yet. */
+  async function findMessage(id: number): Promise<Message | null> {
+    const row = db.prepare(`SELECT * FROM messages WHERE id = ?`).get(id) as MsgRow | undefined;
+    if (row) return decode(row);
+    if (!client) return null;
+    try {
+      const r = await client.thread(id);
+      r.messages.forEach(upsertMessage);
+      return r.messages.find((m) => m.id === id) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The default team for a message's issue: the channel's Linear route, the last one used, the first one. */
+  async function defaultTeam(m: Message, teams: { id: string; key: string }[]) {
+    const routed = integrations().linear_routes.find((r) => r.kind === "team" && r.channel_id === m.channel_id)?.key;
+    const last = await bb.storage.kv.get<string>("linear:lastTeam");
+    return teams.find((t) => t.key === routed) ?? teams.find((t) => t.id === last) ?? teams[0] ?? null;
+  }
+
+  /**
+   * A person turns a chat message into a Linear issue with their own Linear key,
+   * then the plugin replies in the message's thread with the issue link.
+   */
+  async function createIssueFrom(messageId: number, team: string, title?: string, description?: string) {
+    const c = needClient();
+    if (!integrationEnv().linear) throw refuse("invalid", "нет ключа Linear: bb secret request LINEAR_API_KEY --write-env ~/.bb/plugins/team/team.env");
+    const m = await findMessage(messageId);
+    if (!m) throw refuse("not_found", `сообщение ${messageId} не найдено`);
+    const teams = await unfurler.linearTeams();
+    const t = teams.find((x) => x.id === team || x.key === team.toUpperCase());
+    if (!t) throw refuse("invalid", `команды Linear ${team} нет среди доступных: ${teams.map((x) => x.key).join(", ") || "—"}`);
+    const draft = issueDraft(m, { channel: channelById(m.channel_id)?.name ?? "general", author: authorOf(m) });
+    const issue = await unfurler.createLinearIssue({ teamId: t.id, title: (title ?? draft.title).trim().slice(0, 255), description: description ?? draft.description });
+    await bb.storage.kv.set("linear:lastTeam", t.id);
+    log("issue", `${issue.identifier} from message ${m.id}`);
+    let replyId: number | null = null;
+    try {
+      const r = await c.post({ channel: m.channel_id, text: issueReply(issue.identifier, issue.url), root_id: m.root_id ?? m.id });
+      upsertMessage(r.message);
+      replyId = r.message.id;
+      changed();
+    } catch (e) {
+      log("warn", `issue ${issue.identifier} created, reply not posted: ${errText(e)}`);
+    }
+    return { identifier: issue.identifier, url: issue.url, replyId };
+  }
+
   bb.rpc.register(rpcContract, {
+    issueDraft: async ({ messageId }) => {
+      if (!integrationEnv().linear) throw refuse("invalid", "нет ключа Linear: попросите агента «подключи Linear к командному чату» (LINEAR_API_KEY в team.env)");
+      const m = await findMessage(messageId);
+      if (!m) throw refuse("not_found", `сообщение ${messageId} не найдено`);
+      const teams = await unfurler.linearTeams(true);
+      if (!teams.length) throw refuse("invalid", "ключ Linear не видит ни одной команды (или не подошёл): bb team status");
+      const d = issueDraft(m, { channel: channelById(m.channel_id)?.name ?? "general", author: authorOf(m) });
+      return { teams, teamId: (await defaultTeam(m, teams))?.id ?? null, ...d };
+    },
+    createIssue: async ({ messageId, teamId, title, description }) => {
+      try {
+        return await createIssueFrom(messageId, teamId, title, description);
+      } catch (e) {
+        if (e instanceof Refusal) throw e;
+        throw refuse("invalid", errText(e));
+      }
+    },
     state: async ({ channel }) => {
       const cfg = config();
       const ch = channelOf(channel ?? "general") ?? snap.channels[0] ?? null;
       let messages: PageMessage[] = [];
       let invocations: PageInvocation[] = [];
+      let cards: Record<string, PageCard> = {};
       if (ch) {
         const roots = (db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel_id = ? AND root_id IS NULL ORDER BY id DESC LIMIT 200) ORDER BY id`).all(ch.id) as MsgRow[]).map(decode);
         const counts = new Map(
           (db.prepare(`SELECT root_id, COUNT(*) n, MAX(created_at) last FROM messages WHERE channel_id = ? AND root_id IS NOT NULL GROUP BY root_id`).all(ch.id) as { root_id: number; n: number; last: number }[]).map((r) => [r.root_id, r]),
         );
         messages = roots.map((m) => pageMessage(m, counts.get(m.id)));
+        cards = cardsFor(roots);
         const first = roots[0]?.id ?? 0;
         invocations = (db.prepare(`SELECT json FROM invocations WHERE root_id >= ? ORDER BY updated_at`).all(first) as { json: string }[])
           .map((r) => invocationSchema.parse(JSON.parse(r.json)))
@@ -665,6 +849,8 @@ export default function teamPlugin(bb: BbPluginApi) {
         channel: ch?.name ?? "general",
         messages,
         invocations,
+        cards,
+        linear: !!integrationEnv().linear,
       };
     },
     unread: async () => {
@@ -682,9 +868,9 @@ export default function teamPlugin(bb: BbPluginApi) {
           // offline: show the local copy
         }
       }
-      const msgs = (db.prepare(`SELECT * FROM messages WHERE id = ? OR root_id = ? ORDER BY id`).all(rootId, rootId) as MsgRow[]).map(decode).map((m) => pageMessage(m));
+      const raw = (db.prepare(`SELECT * FROM messages WHERE id = ? OR root_id = ? ORDER BY id`).all(rootId, rootId) as MsgRow[]).map(decode);
       const invs = (db.prepare(`SELECT json FROM invocations WHERE root_id = ? ORDER BY updated_at`).all(rootId) as { json: string }[]).map((r) => pageInvocation(invocationSchema.parse(JSON.parse(r.json))));
-      return { messages: msgs, invocations: invs };
+      return { messages: raw.map((m) => pageMessage(m)), invocations: invs, cards: cardsFor(raw) };
     },
     post: async ({ channel, text, rootId, files }) => {
       const c = needClient();
@@ -822,6 +1008,33 @@ export default function teamPlugin(bb: BbPluginApi) {
         return (await client.cancel(id)).invocation;
       },
       reconnect: connect,
+      integrationsText: async () => {
+        const env = integrationEnv();
+        const gh = await githubAuth();
+        let linear = env.linear ? "LINEAR_API_KEY set" : "MISSING (LINEAR_API_KEY in team.env): no Linear cards, no issues from chat";
+        if (env.linear)
+          try {
+            linear += ` (as ${(await unfurler.linearViewer()) ?? "?"}; teams ${(await unfurler.linearTeams(true)).map((t) => t.key).join(" ") || "-"})`;
+          } catch (e) {
+            linear += ` (${errText(e)})`;
+          }
+        const i = integrations();
+        const routes = i.linear_routes.map((r) => `${r.kind === "team" ? r.key : `project ${r.key}`}→#${channelById(r.channel_id)?.name ?? "?"}`).join(" ") || "-";
+        return [
+          `github: ${gh.source === "team.env" ? "GITHUB_TOKEN from team.env" : gh.source === "gh" ? "token of the gh CLI" : "anonymous: public repos only, 60 requests/hour"}`,
+          `linear: ${linear}`,
+          `room: linear webhook ${i.linear_webhook ? "on" : "off"}; routes ${routes}; shared ${i.shared.map((x) => `${x.kind}:${x.key}`).join(" ") || "-"}`,
+        ].join("\n");
+      },
+      createIssue: async (messageId, team, title) => {
+        if (!team) {
+          const m = await findMessage(messageId);
+          const t = m ? await defaultTeam(m, await unfurler.linearTeams()) : null;
+          if (!t) throw new Error("no Linear team: pass --team KEY");
+          team = t.key;
+        }
+        return createIssueFrom(messageId, team, title ?? undefined);
+      },
     }),
   );
 

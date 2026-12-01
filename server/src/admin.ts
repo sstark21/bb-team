@@ -12,6 +12,12 @@
 //   invocations [--open]                  recent calls, or the ones taken but not finished
 //   invocation cancel <id> [reason]       close a stuck call; the owner's bb stops its turn
 //   backup                                run the daily backup now
+//   linear route team|project <key> <channel>   Linear events of a team (FE) or a project (id or name) go to a channel
+//   linear unroute team|project <key>
+//   linear status                         webhook secret set?, routes
+//   share github <owner/repo|owner/*> | share linear <TEAM>   content an agent may get in full when a colleague calls it
+//   unshare github|linear <key>
+//   shares
 import { join } from "node:path";
 import { runBackup } from "./backup";
 import { Room, RoomError } from "./room";
@@ -27,6 +33,7 @@ const pos = rest;
 const date = (ms: number | null) => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "-");
 
 const room = new Room(join(dataDir, "team.sqlite"));
+const channelName = (id: string) => room.channel(id)?.name ?? id;
 const printToken = (name: string, token: string) => {
   if (flag("--env")) console.log(`TEAM_URL=${publicUrl}\nTEAM_TOKEN=${token}`);
   else console.log(`member ${name}\nTEAM_URL=${publicUrl}\nTEAM_TOKEN=${token}\n(shown once; pass it to the person privately)`);
@@ -62,11 +69,34 @@ try {
   } else if (area === "invocation" && cmd === "cancel" && pos[0]) {
     const inv = room.closeInvocation(pos[0], pos.slice(1).join(" ") || "отменено администратором");
     console.log(`${inv.id} ${inv.status}${inv.error ? `: ${inv.error}` : ""}`);
+  } else if (area === "linear" && cmd === "route" && (pos[0] === "team" || pos[0] === "project") && pos[1] && pos[2]) {
+    const r = room.setLinearRoute(pos[0], pos[1], pos[2]);
+    console.log(`Linear ${r.kind} ${r.key} → #${channelName(r.channel_id)}`);
+  } else if (area === "linear" && cmd === "unroute" && (pos[0] === "team" || pos[0] === "project") && pos[1]) {
+    console.log(room.removeLinearRoute(pos[0], pos[1]) ? "removed" : "no such route");
+  } else if (area === "linear" && cmd === "status") {
+    const i = room.integrations();
+    console.log(`webhook: ${i.linear_webhook ? "on: the server has LINEAR_WEBHOOK_SECRET, POST /api/hooks/linear accepts signed deliveries" : "off: the server started without LINEAR_WEBHOOK_SECRET"}`);
+    for (const r of i.linear_routes) console.log(`  ${r.kind.padEnd(7)} ${r.key.padEnd(20)} → #${channelName(r.channel_id)}`);
+    if (!i.linear_routes.length) console.log("  no routes: events are dropped (team-admin linear route team <KEY> general)");
+  } else if (area === "share" && (cmd === "github" || cmd === "linear") && pos[0]) {
+    const s = room.share(cmd, pos[0]);
+    console.log(`shared ${s.kind} ${s.key}`);
+  } else if (area === "unshare" && (cmd === "github" || cmd === "linear") && pos[0]) {
+    console.log(room.unshare(cmd, pos[0]) ? "removed" : "not shared");
+  } else if (area === "shares") {
+    const i = room.integrations();
+    for (const s of i.shared) console.log(`${s.kind.padEnd(7)} ${s.key}`);
+    for (const r of i.linear_routes) console.log(`linear  ${r.kind === "team" ? r.key : `project ${r.key}`} (routed to #${channelName(r.channel_id)})`);
+    if (!i.shared.length && !i.linear_routes.length) console.log("nothing shared: colleagues' calls get only public GitHub content");
   } else if (area === "backup") {
     const r = runBackup(room, dataDir, backupDir);
     console.log(`${r.db}\nfiles copied: ${r.filesCopied}, pruned: ${r.pruned.join(", ") || "-"}`);
   } else {
-    console.log("usage: team-admin member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup");
+    console.log(
+      "usage: team-admin member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup\n" +
+        "       team-admin linear route|unroute team|project <key> [channel] | linear status | share|unshare github|linear <key> | shares",
+    );
     process.exitCode = area ? 1 : 0;
   }
 } catch (e) {

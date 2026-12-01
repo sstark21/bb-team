@@ -8,6 +8,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
+import { linearChange, linearSignatureOk, MAX_SKEW_MS, MAX_WEBHOOK_BYTES } from "./linear";
 import { MIN_PLUGIN_VERSION, Room, RoomError, SERVER_VERSION, type Member, type RoomEvent } from "./room";
 
 export { MAX_FILE_BYTES };
@@ -34,7 +35,9 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const bearer = (req: Request) => req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? null;
 const num = (v: string | null) => (v && /^\d+$/.test(v) ? Number(v) : undefined);
 
-export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void }): RoomServer {
+export const LINEAR_HOOK_PATH = "/api/hooks/linear";
+
+export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number }): RoomServer {
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
   mkdirSync(join(opts.dataDir, "files"), { recursive: true });
   const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
@@ -55,6 +58,52 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     }
   };
   const info = () => ({ version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION, instance: room.instance() });
+  const linearSecret = opts.linearSecret?.trim() || null;
+  room.linearWebhook = !!linearSecret;
+  const now = opts.now ?? Date.now;
+
+  /**
+   * The only route without a member token. Without LINEAR_WEBHOOK_SECRET it does
+   * not exist (404). A delivery must carry a valid HMAC of its raw body and a
+   * timestamp within a minute; a repeated delivery id is acknowledged and dropped.
+   */
+  async function linearHook(req: Request): Promise<Response> {
+    if (!linearSecret || req.method !== "POST") return json({ error: "not found" }, 404);
+    const len = Number(req.headers.get("content-length") ?? "0");
+    if (len > MAX_WEBHOOK_BYTES) return json({ error: "too large" }, 413);
+    const raw = new Uint8Array(await req.arrayBuffer());
+    if (raw.length > MAX_WEBHOOK_BYTES) return json({ error: "too large" }, 413);
+    if (!linearSignatureOk(raw, req.headers.get("linear-signature"), linearSecret)) {
+      log(`linear hook: bad signature`);
+      return json({ error: "bad signature" }, 401);
+    }
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+    } catch {
+      return json({ error: "body must be JSON" }, 400);
+    }
+    const ts = Number(payload.webhookTimestamp);
+    if (!Number.isFinite(ts) || Math.abs(now() - ts) > MAX_SKEW_MS) {
+      log(`linear hook: stale timestamp ${payload.webhookTimestamp}`);
+      return json({ error: "stale delivery" }, 401);
+    }
+    const delivery = req.headers.get("linear-delivery");
+    if (delivery && room.deliverySeen(delivery)) return json({ ok: true, duplicate: true });
+    const change = linearChange(payload);
+    const ch = change ? room.linearChannel(change) : null;
+    let out: Record<string, unknown> = { ok: true, ignored: true };
+    if (change && !ch) {
+      log(`linear hook: ${change.meta.identifier} ${change.meta.event}: no route for team ${change.teamKey ?? "?"}`);
+      out = { ok: true, routed: false };
+    } else if (change && ch) {
+      const message = room.postAppMessage("linear", ch.id, change.text, { linear: change.meta });
+      log(`linear hook: ${change.meta.identifier} ${change.meta.event} → #${ch.name} (${message.id})`);
+      out = { ok: true, message_id: message.id };
+    }
+    if (delivery) room.markDelivery(delivery);
+    return json(out);
+  }
 
   const online = () => [...sockets.entries()].filter(([, s]) => s.size > 0).map(([id]) => id);
   const sendAll = (msg: unknown) => {
@@ -96,6 +145,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     channels: room.channels(),
     members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: online().includes(m.id) })),
     agents: room.agents(),
+    integrations: room.integrations(),
     last_event_id: room.lastEventId(),
   });
 
@@ -223,6 +273,14 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
         return json({ error: "websocket upgrade expected" }, 400);
       }
       if (!url.pathname.startsWith("/api/")) return json({ error: "not found" }, 404);
+      if (url.pathname === LINEAR_HOOK_PATH) {
+        try {
+          return await linearHook(req);
+        } catch (e) {
+          log(`500 linear hook: ${e instanceof Error ? e.stack : String(e)}`);
+          return json({ error: "internal error" }, 500);
+        }
+      }
       const me = room.authenticate(bearer(req));
       if (!me) return json({ error: "unauthorized" }, 401);
       try {

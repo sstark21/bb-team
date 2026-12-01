@@ -7,14 +7,33 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 
-import { MAX_CHAIN_DEPTH, MAX_TEXT, RESERVED_NAMES, type Agent, type Author, type Channel, type FileMeta, type Invocation, type InvocationStatus, type Member, type Message, type RawRoomEvent, type Skip } from "../../plugin/lib/protocol";
+import {
+  MAX_CHAIN_DEPTH,
+  MAX_TEXT,
+  RESERVED_NAMES,
+  type Agent,
+  type Author,
+  type Channel,
+  type FileMeta,
+  type Integrations,
+  type Invocation,
+  type InvocationStatus,
+  type LinearRoute,
+  type Member,
+  type Message,
+  type MessageMeta,
+  type RawRoomEvent,
+  type SharedSource,
+  type Skip,
+} from "../../plugin/lib/protocol";
 
 export { MAX_CHAIN_DEPTH, MAX_TEXT };
 export type { Agent, Channel, FileMeta, Invocation, InvocationStatus, Member, Message, Skip };
 export type RoomEvent = RawRoomEvent;
 
-export const SERVER_VERSION = "0.4.0";
-export const MIN_PLUGIN_VERSION = "0.3.0";
+export const SERVER_VERSION = "0.5.0";
+/** 0.5: messages from integrations (author_kind "app") that older plugins cannot parse. */
+export const MIN_PLUGIN_VERSION = "0.5.0";
 /** Invocations of one agent per hour by people other than its owner. */
 export const GUEST_CALLS_PER_HOUR = 20;
 /** Invocations of one agent per hour by its owner: stops loops even if a guard is bypassed. */
@@ -59,19 +78,28 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS invocations_owner ON invocations (owner_id, status)`,
   `CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS linear_routes (kind TEXT NOT NULL, key TEXT NOT NULL, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (kind, key))`,
+  `CREATE TABLE IF NOT EXISTS shared_sources (kind TEXT NOT NULL, key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (kind, key))`,
+  `CREATE TABLE IF NOT EXISTS webhook_deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
 ];
 // Columns added after the first release; each runs once.
 const ADDED_COLUMNS: [table: string, column: string, ddl: string][] = [
   ["messages", "final", "ALTER TABLE messages ADD COLUMN final INTEGER NOT NULL DEFAULT 0"],
   ["members", "token_gen", "ALTER TABLE members ADD COLUMN token_gen INTEGER NOT NULL DEFAULT 1"],
   ["invocations", "claimed_by", "ALTER TABLE invocations ADD COLUMN claimed_by TEXT"],
+  ["messages", "meta", "ALTER TABLE messages ADD COLUMN meta TEXT"],
 ];
 const AFTER_COLUMNS = [
   // at most one final answer per invocation: a retried post returns the first one
   `CREATE UNIQUE INDEX IF NOT EXISTS messages_final ON messages (invocation_id) WHERE final = 1`,
 ];
 
-type MessageRow = Omit<Message, "mentions" | "files"> & { mentions: string; files: string };
+type MessageRow = Omit<Message, "mentions" | "files" | "meta"> & { mentions: string; files: string; meta: string | null };
+/** Integrations that post into channels. */
+export const APPS = ["linear"] as const;
+export type App = (typeof APPS)[number];
+export const LINEAR_KEY_RE = /^[A-Z][A-Z0-9]{0,9}$/;
+export const GITHUB_SOURCE_RE = /^[a-z0-9][a-z0-9-]{0,38}\/(\*|[a-z0-9._-]{1,100})$/;
 
 /** File names are shown to people and agents: no control characters, separators or leading dots. */
 export function cleanFileName(raw: string): string {
@@ -90,6 +118,18 @@ export class Room {
   readonly db: Database;
   /** Called after every appended event (the HTTP layer fans it out over WebSocket). */
   onEvent: (e: RoomEvent) => void = () => {};
+  /**
+   * The server has a Linear signing secret. Kept in the database, so `team-admin`
+   * (another process, maybe another environment) reports what the server does.
+   */
+  get linearWebhook(): boolean {
+    return (this.db.query(`SELECT value FROM meta WHERE key = 'linear_webhook'`).get() as { value: string } | null)?.value === "1";
+  }
+  set linearWebhook(on: boolean) {
+    if (on === this.linearWebhook) return;
+    this.db.query(`INSERT INTO meta (key, value) VALUES ('linear_webhook', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(on ? "1" : "0");
+    this.integrationsChanged();
+  }
   now: () => number = () => Date.now();
 
   constructor(path: string) {
@@ -460,7 +500,112 @@ export class Room {
     return r ? this.decode(r) : null;
   }
   private decode(r: MessageRow): Message {
-    return { ...r, mentions: JSON.parse(r.mentions), files: JSON.parse(r.files) };
+    return { ...r, mentions: JSON.parse(r.mentions), files: JSON.parse(r.files), meta: r.meta ? (JSON.parse(r.meta) as MessageMeta) : null };
+  }
+
+  /**
+   * A message from an integration (a Linear event). It has no mentions, so it
+   * never calls an agent or pushes to a person, whatever its text says.
+   */
+  postAppMessage(app: App, channelId: string, text: string, meta: MessageMeta | null): Message {
+    if (!this.channel(channelId)) throw new RoomError(404, `no channel ${channelId}`);
+    const body = text.trim().slice(0, MAX_TEXT);
+    if (!body) throw new RoomError(400, "empty message");
+    const r = this.db
+      .query(`INSERT INTO messages (channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, final, meta, created_at) VALUES (?, NULL, 'app', ?, ?, '[]', '[]', NULL, 0, ?, ?) RETURNING id`)
+      .get(channelId, app, body, meta ? JSON.stringify(meta) : null, this.now()) as { id: number };
+    const message = this.message(r.id)!;
+    this.emit("message.created", { message });
+    return message;
+  }
+
+  // ------------------------------------------------------------ integrations
+
+  integrations(): Integrations {
+    return {
+      linear_routes: this.db.query(`SELECT kind, key, channel_id FROM linear_routes ORDER BY kind, key`).all() as LinearRoute[],
+      shared: this.db.query(`SELECT kind, key FROM shared_sources ORDER BY kind, key`).all() as SharedSource[],
+      linear_webhook: this.linearWebhook,
+    };
+  }
+  private integrationsChanged() {
+    this.emit("integrations.updated", { integrations: this.integrations() });
+  }
+
+  /** Team keys are upper case (FE); a project is named by its id or its name (matched case-insensitively). */
+  static routeKey(kind: "team" | "project", key: string): string {
+    const k = key.trim();
+    if (kind === "team") {
+      if (!LINEAR_KEY_RE.test(k.toUpperCase())) throw new RoomError(400, "Linear team key: letters and digits, e.g. FE");
+      return k.toUpperCase();
+    }
+    if (!k || k.length > 200) throw new RoomError(400, "project: its Linear id or name");
+    return k.toLowerCase();
+  }
+
+  /** Admin: events of this Linear team or project go to this channel (one channel per team or project). */
+  setLinearRoute(kind: "team" | "project", key: string, channelName: string): LinearRoute {
+    if (kind !== "team" && kind !== "project") throw new RoomError(400, "route kind is team or project");
+    const ch = this.channelByName(channelName);
+    if (!ch) throw new RoomError(404, `no channel ${channelName}`);
+    const k = Room.routeKey(kind, key);
+    this.db
+      .query(`INSERT INTO linear_routes (kind, key, channel_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE SET channel_id = excluded.channel_id`)
+      .run(kind, k, ch.id, this.now());
+    this.integrationsChanged();
+    return { kind, key: k, channel_id: ch.id };
+  }
+  removeLinearRoute(kind: "team" | "project", key: string): boolean {
+    const n = this.db.query(`DELETE FROM linear_routes WHERE kind = ? AND key = ?`).run(kind, Room.routeKey(kind, key)).changes;
+    if (n) this.integrationsChanged();
+    return n > 0;
+  }
+
+  /** The channel for a Linear change: a project route wins over a team route. */
+  linearChannel(c: { teamKey: string | null; projectId: string | null; projectName: string | null }): Channel | null {
+    const q = this.db.query(`SELECT channel_id FROM linear_routes WHERE kind = ? AND key = ?`);
+    for (const p of [c.projectId, c.projectName]) {
+      const r = p ? (q.get("project", p.toLowerCase()) as { channel_id: string } | null) : null;
+      if (r) return this.channel(r.channel_id);
+    }
+    const t = c.teamKey ? (q.get("team", c.teamKey.toUpperCase()) as { channel_id: string } | null) : null;
+    return t ? this.channel(t.channel_id) : null;
+  }
+
+  static sharedKey(kind: "github" | "linear", key: string): string {
+    const k = key.trim();
+    if (kind === "github") {
+      if (!GITHUB_SOURCE_RE.test(k.toLowerCase())) throw new RoomError(400, "GitHub source: owner/repo or owner/*");
+      return k.toLowerCase();
+    }
+    if (kind === "linear") {
+      if (!LINEAR_KEY_RE.test(k.toUpperCase())) throw new RoomError(400, "Linear team key, e.g. FE");
+      return k.toUpperCase();
+    }
+    throw new RoomError(400, "shared source kind is github or linear");
+  }
+  /** Admin: content of this repo (or Linear team) may reach an agent in full when a colleague calls it. */
+  share(kind: "github" | "linear", key: string): SharedSource {
+    const k = Room.sharedKey(kind, key);
+    this.db.query(`INSERT OR IGNORE INTO shared_sources (kind, key, created_at) VALUES (?, ?, ?)`).run(kind, k, this.now());
+    this.integrationsChanged();
+    return { kind, key: k };
+  }
+  unshare(kind: "github" | "linear", key: string): boolean {
+    const n = this.db.query(`DELETE FROM shared_sources WHERE kind = ? AND key = ?`).run(kind, Room.sharedKey(kind, key)).changes;
+    if (n) this.integrationsChanged();
+    return n > 0;
+  }
+
+  /** This webhook delivery was handled already (Linear retries a delivery it thinks failed). */
+  deliverySeen(deliveryId: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM webhook_deliveries WHERE id = ?`).get(deliveryId.slice(0, 100));
+  }
+  /** Remember a handled delivery (after it was handled: a failed one may come again). */
+  markDelivery(deliveryId: string) {
+    const now = this.now();
+    this.db.query(`DELETE FROM webhook_deliveries WHERE at < ?`).run(now - 7 * 86400_000);
+    this.db.query(`INSERT OR IGNORE INTO webhook_deliveries (id, at) VALUES (?, ?)`).run(deliveryId.slice(0, 100), now);
   }
 
   /** Channel messages, newest last. `before` pages backwards by id. Includes thread replies when `withReplies`. */

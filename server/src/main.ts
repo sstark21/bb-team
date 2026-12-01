@@ -3,6 +3,7 @@
 //   TEAM_BACKUP_DIR  daily backups (default $TEAM_DATA_DIR/backups)
 //   TEAM_BACKUP_HOUR UTC hour after which the daily backup runs (default 1)
 //   PORT             listen port (default 8787)
+//   LINEAR_WEBHOOK_SECRET  signing secret of the Linear webhook; without it POST /api/hooks/linear is 404
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { backupDue, runBackup } from "./backup";
@@ -15,7 +16,7 @@ const backupHour = Number(process.env.TEAM_BACKUP_HOUR ?? 1);
 mkdirSync(dataDir, { recursive: true });
 
 const room = new Room(join(dataDir, "team.sqlite"));
-const srv = startServer(room, { port: Number(process.env.PORT ?? 8787), dataDir });
+const srv = startServer(room, { port: Number(process.env.PORT ?? 8787), dataDir, linearSecret: process.env.LINEAR_WEBHOOK_SECRET ?? null });
 console.log(`team-room listening on ${srv.url}, data ${dataDir}`);
 
 const tick = () => {

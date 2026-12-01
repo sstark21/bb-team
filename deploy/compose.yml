@@ -21,6 +21,8 @@ services:
       TEAM_PUBLIC_URL: ${TEAM_PUBLIC_URL:-https://team.kotproject.dev}
       # hour (UTC) after which the daily backup runs
       TEAM_BACKUP_HOUR: ${TEAM_BACKUP_HOUR:-1}
+      # signing secret of the Linear webhook (Linear → Settings → API → Webhooks); empty: no webhook route
+      LINEAR_WEBHOOK_SECRET: ${LINEAR_WEBHOOK_SECRET:-}
     networks: [team]
 
   cloudflared:

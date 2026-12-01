@@ -5,6 +5,8 @@
 #   team-admin channel add <name> [topic] | channel list
 #   team-admin agents
 #   team-admin backup                      run the daily backup now
+#   team-admin linear route team FE general | linear status   Linear events → channel
+#   team-admin share github owner/repo | shares              what colleagues' agent calls may see
 #   team-admin status                      container, health, last backups
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

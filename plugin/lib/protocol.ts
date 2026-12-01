@@ -23,17 +23,28 @@ export const agentSchema = z.object({
 });
 export const channelSchema = z.object({ id: z.string(), name: z.string(), topic: z.string(), created_at: z.number(), agent_ids: z.array(z.string()) });
 export const fileMetaSchema = z.object({ id: z.string(), sha256: z.string(), name: z.string(), mime: z.string(), size: z.number(), uploader_id: z.string(), created_at: z.number() });
+export const linearEventMetaSchema = z.object({
+  event: z.enum(["status", "assignee", "comment"]),
+  identifier: z.string(),
+  url: z.string().nullable(),
+  title: z.string().nullable(),
+  team: z.string().nullable(),
+});
+export const messageMetaSchema = z.object({ linear: linearEventMetaSchema.optional() }).passthrough();
 export const messageSchema = z.object({
   id: z.number(),
   channel_id: z.string(),
   root_id: z.number().nullable(),
-  author_kind: z.enum(["member", "agent"]),
+  /** `app`: an integration (author_id names it, e.g. "linear"); its messages never call agents. */
+  author_kind: z.enum(["member", "agent", "app"]),
   author_id: z.string(),
   text: z.string(),
   mentions: z.array(z.string()),
   files: z.array(fileMetaSchema),
   invocation_id: z.string().nullable(),
   final: z.number().optional(),
+  /** Structured facts about an integration message (what it is about). */
+  meta: messageMetaSchema.nullable().optional(),
   created_at: z.number(),
 });
 /** `needs_owner`: the bb thread waits for its owner's approval (a permission prompt or a question). */
@@ -58,6 +69,18 @@ export const invocationSchema = z.object({
 });
 export const serverInfoSchema = z.object({ version: z.string(), minPluginVersion: z.string(), instance: z.string().optional() });
 
+/**
+ * Integrations the room admin configured (`team-admin linear …`, `team-admin share …`):
+ * - linear_routes: which channel gets the events of a Linear team or project;
+ * - shared: GitHub repos (owner/repo or owner/*) and Linear teams whose content the
+ *   team shares; only those reach an agent in full when a colleague calls it.
+ *   A Linear team or project with a route counts as shared.
+ */
+export const linearRouteSchema = z.object({ kind: z.enum(["team", "project"]), key: z.string(), channel_id: z.string() });
+export const sharedSourceSchema = z.object({ kind: z.enum(["github", "linear"]), key: z.string() });
+export const integrationsSchema = z.object({ linear_routes: z.array(linearRouteSchema), shared: z.array(sharedSourceSchema), linear_webhook: z.boolean() });
+export const EMPTY_INTEGRATIONS: Integrations = { linear_routes: [], shared: [], linear_webhook: false };
+
 export type Member = z.infer<typeof memberSchema>;
 export type MemberRow = z.infer<typeof memberRowSchema>;
 export type Agent = z.infer<typeof agentSchema>;
@@ -67,6 +90,11 @@ export type Message = z.infer<typeof messageSchema>;
 export type InvocationStatus = z.infer<typeof invocationStatusSchema>;
 export type Invocation = z.infer<typeof invocationSchema>;
 export type ServerInfo = z.infer<typeof serverInfoSchema>;
+export type MessageMeta = z.infer<typeof messageMetaSchema>;
+export type LinearEventMeta = z.infer<typeof linearEventMetaSchema>;
+export type LinearRoute = z.infer<typeof linearRouteSchema>;
+export type SharedSource = z.infer<typeof sharedSourceSchema>;
+export type Integrations = z.infer<typeof integrationsSchema>;
 export type Author = { kind: "member" | "agent"; id: string };
 export type Skip = { handle: string; reason: string };
 
@@ -77,6 +105,7 @@ export const roomEventSchema = z.discriminatedUnion("type", [
   z.object({ id: z.number(), type: z.literal("agent.updated"), created_at: z.number(), payload: z.object({ agent: agentSchema }) }),
   z.object({ id: z.number(), type: z.literal("channel.updated"), created_at: z.number(), payload: z.object({ channel: channelSchema }) }),
   z.object({ id: z.number(), type: z.literal("member.updated"), created_at: z.number(), payload: z.object({ member: memberSchema }) }),
+  z.object({ id: z.number(), type: z.literal("integrations.updated"), created_at: z.number(), payload: z.object({ integrations: integrationsSchema }) }),
 ]);
 export type RoomEvent = z.infer<typeof roomEventSchema>;
 export type RoomEventType = RoomEvent["type"];
@@ -89,6 +118,8 @@ export const roomStateSchema = z.object({
   channels: z.array(channelSchema),
   members: z.array(memberRowSchema),
   agents: z.array(agentSchema),
+  /** Missing on servers before 0.5. */
+  integrations: integrationsSchema.optional(),
   last_event_id: z.number(),
 });
 export type RoomState = z.infer<typeof roomStateSchema>;

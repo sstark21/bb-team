@@ -11,7 +11,7 @@ import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
 import type { LocalAgentConfig } from "./agent";
 import { RoomClient, type Invocation, type Member, type RoomPort } from "./client";
-import { Runs, STALL_MS, type Db, type RetryDecision, type ThreadsPort, type TurnState } from "./runs";
+import { Runs, STALL_MS, type Db, type RetryDecision, type RunsDeps, type ThreadsPort, type TurnState } from "./runs";
 import { findTurn, type TurnEvent } from "./turns";
 
 type FakeThread = {
@@ -191,8 +191,9 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string } = {}) {
+function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string; links?: RunsDeps["links"] } = {}) {
   return new Runs({
+    links: opts.links,
     db: db as unknown as Db,
     room: () => opts.roomPort ?? kotClient,
     threads: bbFake,
@@ -231,6 +232,39 @@ const port = (over: Partial<RoomPort>): RoomPort => ({
   openInvocations: () => kotClient.openInvocations(),
   post: (i) => kotClient.post(i),
   ...over,
+});
+
+describe("GitHub and Linear context (slice 2)", () => {
+  const promptOf = (threadId: string, n = 0) => JSON.stringify(bbFake.threads.get(threadId)!.events.filter((e) => e.type === "client/turn/requested")[n]!.data.input);
+
+  test("refs of the thread reach the prompt as data; a follow-up gets only the new messages' refs", async () => {
+    const seen: { texts: string[]; mode: string }[] = [];
+    const runs = makeRuns({
+      links: async (messages, mode) => {
+        seen.push({ texts: messages.map((m) => m.text), mode });
+        return messages.some((m) => m.text.includes("FE-1")) ? [{ ref: "FE-1", kind: "linear", url: null, title: "Экран оплаты", state: "In Progress" }] : [];
+      },
+    });
+    const root = (await vasyaClient.post({ channel: "general", text: "обсуждаем FE-1" })).message;
+    const a = await call("@kot-dev что там?", root.id);
+    await runs.take(a);
+    const t = runs.run(a.id)!.thread_id!;
+    expect(promptOf(t)).toContain("Экран оплаты");
+    expect(seen[0]).toEqual({ texts: ["обсуждаем FE-1", "@kot-dev что там?"], mode: "guest" });
+    await answer(runs, t, "ок");
+    const b = await call("@kot-dev а дальше?", root.id);
+    await runs.take(b);
+    expect(seen[1]!.texts).toEqual(["@kot-dev а дальше?"]); // the agent's own answer is already seen
+    expect(promptOf(t, 1)).not.toContain("Экран оплаты");
+  });
+
+  test("a failing resolver does not fail the call", async () => {
+    const runs = makeRuns({ links: async () => Promise.reject(new Error("GitHub down")) });
+    const a = await call("@kot-dev kot/web#1");
+    await runs.take(a);
+    expect(runs.run(a.id)!.status).toBe("running");
+    expect(logs.some((l) => l.includes("GitHub down"))).toBe(true);
+  });
 });
 
 describe("a call is settled only by its own turn", () => {

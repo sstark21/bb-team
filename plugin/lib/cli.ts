@@ -28,7 +28,18 @@ export type CliDeps = {
   reconnect: () => Promise<void>;
   /** The owner gives up on a call of their own agent (a stuck branch). */
   cancel: (invocationId: string) => Promise<{ id: string; status: string; error: string | null }>;
+  /** GitHub and Linear: whose credentials, what the room routes and shares. */
+  integrationsText: () => Promise<string>;
+  /** A person turns a chat message into a Linear issue (their own Linear key). */
+  createIssue: (messageId: number, team: string | null, title: string | null) => Promise<{ identifier: string; url: string; replyId: number | null }>;
 };
+
+/** Agents a chat call started never act as the person: no posts, no issues. */
+async function refuseInTeamThread(d: CliDeps, ctx: { threadId?: string | null; cwd?: string | null }, what: string, hint: string) {
+  // BB_THREAD_ID can be unset by the caller; the working directory of a team thread is checked too.
+  if ((ctx.threadId && (await d.insideTeamThread(ctx.threadId))) || (ctx.cwd && (await d.insideTeamWorkspace(ctx.cwd))))
+    throw new PluginCliError(`${what} is disabled in threads started by the team chat`, { code: "forbidden", hint });
+}
 
 const ok = (s: string) => ({ exitCode: 0, stdout: s.endsWith("\n") ? s : `${s}\n` });
 const time = (ms: number) => new Date(ms).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -44,7 +55,7 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
     commands: {
       status: cliCommand({
         summary: "Connection, me, channels, recent calls of my agents",
-        run: () => {
+        run: async () => {
           const cfg = d.configured();
           const c = d.connection();
           const lines = [
@@ -56,6 +67,11 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
             `channels: ${d.channels().map((x) => `#${x.name}`).join(" ") || "-"}   unread: ${d.channels().reduce((s, x) => s + x.unread, 0)}`,
             `online: ${d.online().map((n) => `@${n}`).join(" ") || "-"}`,
           ];
+          try {
+            lines.push(await d.integrationsText());
+          } catch (e) {
+            lines.push(`integrations: ${e instanceof Error ? e.message : String(e)}`);
+          }
           const runs = d.recentRuns();
           if (runs.length) lines.push("recent calls of my agents:", ...runs.map((r) => `  ${r.invocation_id} ${r.status.padEnd(8)} ${time(r.created_at)} thread ${r.thread_id ?? "-"}`));
           return ok(lines.join("\n"));
@@ -69,12 +85,12 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
         },
         positionals: [{ name: "text", description: "Message text", required: true, variadic: true }],
         run: async ({ options, positionals }, ctx) => {
-          // BB_THREAD_ID can be unset by the caller; the working directory of a team thread is checked too.
-          if ((ctx.threadId && (await d.insideTeamThread(ctx.threadId))) || (ctx.cwd && (await d.insideTeamWorkspace(ctx.cwd))))
-            throw new PluginCliError("bb team post is disabled in threads started by the team chat", {
-              code: "forbidden",
-              hint: "Your final answer goes to the channel thread automatically; use the team_post tool for a short note. People post from the «Команда» page.",
-            });
+          await refuseInTeamThread(
+            d,
+            ctx,
+            "bb team post",
+            "Your final answer goes to the channel thread automatically; use the team_post tool for a short note. People post from the «Команда» page.",
+          );
           const text = positionals.text.join(" ").trim();
           if (!text) throw new PluginCliError('usage: bb team post "<text>"');
           const r = await d.post(options.channel, text, options.root ?? null);
@@ -106,6 +122,21 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
         },
       }),
       agents: cliCommand({ summary: "All agents and owners; mine with project", run: () => ok(d.agentsText() || "no agents") }),
+      issue: cliCommand({
+        summary: "Turn a chat message into a Linear issue with your Linear key (people only; refused inside team threads)",
+        options: {
+          team: { type: "string", description: "Linear team key (default: the channel's Linear team, else the last one used)" },
+          title: { type: "string", description: "Issue title (default: the message's first line)" },
+        },
+        positionals: [{ name: "message", description: "Message id (bb team read shows ids)", required: true }],
+        run: async ({ options, positionals }, ctx) => {
+          await refuseInTeamThread(d, ctx, "bb team issue", "Creating a Linear issue from the chat is the person's action: they use the «→ Linear» button on the message or ask in their own thread.");
+          const id = Number(positionals.message);
+          if (!Number.isInteger(id) || id < 1) throw new PluginCliError("usage: bb team issue <message id> [--team KEY] [--title …]");
+          const r = await d.createIssue(id, options.team ?? null, options.title ?? null);
+          return ok(`${r.identifier} ${r.url}${r.replyId ? `\nlinked in the chat thread (message ${r.replyId})` : "\nthe chat reply was not posted"}`);
+        },
+      }),
       reconnect: cliCommand({
         summary: "Reload team.env and reconnect",
         run: async () => {

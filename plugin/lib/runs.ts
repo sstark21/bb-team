@@ -21,6 +21,7 @@ import type { Directory, LocalAgentConfig, RunMode } from "./agent";
 import { buildPrompt, channelReply, conversationKey, execution, runMode, scrubSecrets } from "./agent";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
 import type { TurnState } from "./turns";
+import type { LinkData } from "./unfurl";
 
 export type { TurnState };
 
@@ -104,6 +105,8 @@ export type RunsDeps = {
   preset: (name: string) => Promise<Preset | null>;
   /** A message from the room to keep in the local mirror. */
   saw?: (m: Message) => void;
+  /** GitHub and Linear refs in these messages as prompt data (lib/unfurl.ts); never fails the call. */
+  links?: (messages: Message[], mode: RunMode) => Promise<LinkData[]>;
   sawInvocation?: (i: Invocation) => void;
   log: (kind: string, text: string) => void;
   changed?: () => void;
@@ -254,7 +257,16 @@ export class Runs {
       attachments.push({ name: f.name, path: String(up.path) });
       files.push(up);
     }
+    const seenBefore = threadId ? (conv?.seen_up_to ?? 0) : 0;
+    let links: LinkData[] = [];
+    try {
+      // a continued conversation gets the refs of the new messages only
+      links = (await this.d.links?.(messages.filter((m) => m.id > seenBefore), mode)) ?? [];
+    } catch (e) {
+      this.d.log("warn", `links for ${inv.id}: ${errText(e)}`);
+    }
     const prompt = buildPrompt({
+      links,
       agent,
       ownerName: this.d.me()?.name ?? "хозяин",
       channelName: this.d.channelName(inv.channel_id),
@@ -264,7 +276,7 @@ export class Runs {
       thread: messages,
       dir,
       attachments,
-      seenUpTo: threadId ? (conv?.seen_up_to ?? 0) : 0,
+      seenUpTo: seenBefore,
       followUp: !!threadId,
       invocationId: inv.id,
     });
