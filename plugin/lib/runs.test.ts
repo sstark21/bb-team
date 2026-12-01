@@ -11,13 +11,27 @@ import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
 import type { LocalAgentConfig } from "./agent";
 import { RoomClient, type Invocation, type Member, type RoomPort } from "./client";
-import { Runs, type Db, type ThreadsPort, type TurnState } from "./runs";
+import { Runs, STALL_MS, type Db, type RetryDecision, type ThreadsPort, type TurnState } from "./runs";
+import { findTurn, type TurnEvent } from "./turns";
 
-type Turn = { seq: number; inv: string | null; state: "queued" | "running" | "done" | "failed"; text: string | null };
-type FakeThread = { id: string; project: string; status: "active" | "idle" | "error"; turns: Turn[]; seq: number; meta: Record<string, unknown>; pending: number };
-const invOf = (input: unknown) => JSON.stringify(input).match(/inv_[0-9a-f]+/)?.[0] ?? null;
+type FakeThread = {
+  id: string;
+  project: string;
+  status: "active" | "idle" | "error";
+  events: TurnEvent[];
+  seq: number;
+  running: string | null; // turn id
+  queue: string[]; // request ids waiting for a turn
+  meta: Record<string, unknown>;
+  pending: number;
+  retryRows: number;
+};
 
-/** A bb whose threads run turns one at a time, like the real one with queue-if-active. */
+/**
+ * A bb whose threads keep an event log in the SDK's shape (requests, accepted
+ * input, agent messages, completed turns) and run one turn at a time, like
+ * the real one with queue-if-active. `turn()` is the real findTurn over it.
+ */
 class FakeBb implements ThreadsPort {
   threads = new Map<string, FakeThread>();
   spawns = 0;
@@ -27,19 +41,33 @@ class FakeBb implements ThreadsPort {
   hangSend: null | "before" | "after" = null;
   spawnDelay = 0;
   sendDelay = 0;
+  decisions = new Map<string, RetryDecision>(); // requestId → provider-retry decision
+  stopped: string[] = [];
   private n = 0;
-  private addTurn(t: FakeThread, inv: string | null) {
-    const running = t.turns.some((x) => x.state === "running");
-    t.turns.push({ seq: ++t.seq, inv, state: running ? "queued" : "running", text: null });
+  private push(t: FakeThread, type: string, data: Record<string, unknown>, turnId?: string) {
+    t.events.push({ seq: ++t.seq, createdAt: Date.now(), type, scope: turnId ? { kind: "turn", turnId } : { kind: "thread" }, data });
+  }
+  private start(t: FakeThread, requestId: string) {
+    const turnId = `turn_${++this.n}`;
+    t.running = turnId;
     t.status = "active";
+    this.push(t, "turn/input/accepted", { clientRequestId: requestId }, turnId);
+  }
+  /** A request arrives: it starts a turn, or waits behind the running one. */
+  request(threadId: string, input: unknown, extra: Record<string, unknown> = {}): string {
+    const t = this.threads.get(threadId)!;
+    const requestId = `req_${++this.n}`;
+    this.push(t, "client/turn/requested", { requestId, input, ...extra });
+    if (t.running) t.queue.push(requestId);
+    else this.start(t, requestId);
+    return requestId;
   }
   async spawn({ projectId, input, metadata }: Parameters<ThreadsPort["spawn"]>[0]) {
     if (this.hangSpawn === "before") return new Promise<string>(() => {});
     await Bun.sleep(this.spawnDelay);
     const id = `thr_${++this.n}`;
-    const t: FakeThread = { id, project: projectId, status: "active", turns: [], seq: 0, meta: metadata, pending: 0 };
-    this.threads.set(id, t);
-    this.addTurn(t, invOf(input));
+    this.threads.set(id, { id, project: projectId, status: "active", events: [], seq: 0, running: null, queue: [], meta: metadata, pending: 0, retryRows: 0 });
+    this.request(id, input);
     this.spawns++;
     if (this.hangSpawn === "after") return new Promise<string>(() => {});
     return id;
@@ -47,22 +75,47 @@ class FakeBb implements ThreadsPort {
   async send(threadId: string, input: unknown[]) {
     if (this.hangSend === "before") return new Promise<void>(() => {});
     await Bun.sleep(this.sendDelay);
-    this.addTurn(this.threads.get(threadId)!, invOf(input));
+    this.request(threadId, input);
     this.sends++;
     if (this.hangSend === "after") return new Promise<void>(() => {});
   }
-  /** The owner types into the agent's thread. */
+  /** The owner types into the agent's thread as a separate turn. */
   ownerTurn(threadId: string) {
-    this.addTurn(this.threads.get(threadId)!, null);
+    return this.request(threadId, [{ type: "text", text: "личный вопрос хозяина" }]);
   }
-  /** The running turn ends with this text; the next queued turn starts. */
-  finish(threadId: string, text: string, state: "done" | "failed" = "done") {
+  /** The owner's message is steered into the running turn. */
+  steer(threadId: string) {
     const t = this.threads.get(threadId)!;
-    const cur = t.turns.find((x) => x.state === "running")!;
-    Object.assign(cur, { state, text });
-    const next = t.turns.find((x) => x.state === "queued");
-    if (next) next.state = "running";
-    t.status = next ? "active" : "idle";
+    const requestId = `req_${++this.n}`;
+    this.push(t, "client/turn/requested", { requestId, input: [{ type: "text", text: "и ещё вопрос хозяина" }] });
+    this.push(t, "turn/input/accepted", { clientRequestId: requestId }, t.running!);
+  }
+  /** The running turn ends; the next queued request starts its own turn. */
+  finish(threadId: string, text: string | null, status: "completed" | "failed" | "interrupted" = "completed") {
+    const t = this.threads.get(threadId)!;
+    const turnId = t.running!;
+    if (text !== null) this.push(t, "item/completed", { item: { type: "agentMessage", text } }, turnId);
+    this.push(t, "turn/completed", { status }, turnId);
+    t.running = null;
+    const next = t.queue.shift();
+    if (next) this.start(t, next);
+    else t.status = status === "failed" ? "error" : "idle";
+  }
+  /** The running turn just stops: no completion is ever logged (a lost host, say). */
+  vanish(threadId: string) {
+    const t = this.threads.get(threadId)!;
+    t.running = null;
+    t.status = "idle";
+  }
+  /** provider-retry re-sends a request (or "Please continue.") with retryOfRequestId. */
+  retry(threadId: string, ofRequestId: string, input: unknown = [{ type: "text", text: "Please continue." }]) {
+    return this.request(threadId, input, { retryOfRequestId: ofRequestId });
+  }
+  lastRequest(threadId: string) {
+    return [...this.threads.get(threadId)!.events].reverse().find((e) => e.type === "client/turn/requested")!.data.requestId as string;
+  }
+  requestsOf(threadId: string, invocationId: string) {
+    return this.threads.get(threadId)!.events.filter((e) => e.type === "client/turn/requested" && JSON.stringify(e.data.input).includes(invocationId)).length;
   }
   async alive(id: string) {
     return this.threads.has(id);
@@ -74,14 +127,23 @@ class FakeBb implements ThreadsPort {
     return this.threads.get(id)?.seq ?? 0;
   }
   async turn(id: string, inv: string, afterSeq: number): Promise<TurnState> {
-    const t = this.threads.get(id)?.turns.find((x) => x.inv === inv && x.seq > afterSeq);
-    if (!t) return { state: "absent" };
-    if (t.state === "queued") return { state: "requested" };
-    if (t.state === "running") return { state: "running" };
-    return t.state === "done" ? { state: "done", text: t.text } : { state: "failed", error: "ход упал" };
+    const t = this.threads.get(id);
+    return findTurn(async ({ afterSeq: after, limit, types }) => (t?.events ?? []).filter((e) => e.seq > after && types.includes(e.type)).slice(0, limit), inv, afterSeq);
   }
   async pendingInteractions(id: string) {
     return this.threads.get(id)?.pending ?? 0;
+  }
+  async queued(id: string) {
+    const t = this.threads.get(id);
+    return (t?.queue.length ?? 0) + (t?.retryRows ?? 0);
+  }
+  async retryDecision(_id: string, requestId: string) {
+    return this.decisions.get(requestId) ?? null;
+  }
+  async stop(id: string) {
+    this.stopped.push(id);
+    const t = this.threads.get(id)!;
+    if (t.running) this.finish(id, null, "interrupted");
   }
   async findSpawned(projectId: string, invocationId: string) {
     for (const t of this.threads.values()) if (t.project === projectId && (t.meta.team as { invocation?: string }).invocation === invocationId) return t.id;
@@ -166,6 +228,7 @@ const port = (over: Partial<RoomPort>): RoomPort => ({
   thread: (r) => kotClient.thread(r),
   download: (f) => kotClient.download(f),
   invocations: () => kotClient.invocations(),
+  openInvocations: () => kotClient.openInvocations(),
   post: (i) => kotClient.post(i),
   ...over,
 });
@@ -213,6 +276,7 @@ describe("a call is settled only by its own turn", () => {
     await runs.take(a);
     const t = runs.run(a.id)!.thread_id!;
     bbFake.finish(t, "", "failed");
+    bbFake.decisions.set(bbFake.lastRequest(t), { kind: "decline", reason: "credit limit" });
     await runs.check(t);
     expect(status(a.id)).toBe("failed");
     expect(finals(a.root_id)[0]!.text).toContain("Не получилось");
@@ -313,7 +377,7 @@ describe("crashes, restarts, reconnects", () => {
     await until(() => runs.run(b.id)?.status === "starting");
     await runs.recover(); // the socket reconnected in the middle of the send
     await p;
-    expect(bbFake.threads.get(t)!.turns.filter((x) => x.inv === b.id)).toHaveLength(1);
+    expect(bbFake.requestsOf(t, b.id)).toBe(1);
     expect(runs.run(b.id)!.status).toBe("running");
   });
 
@@ -453,5 +517,106 @@ describe("intake", () => {
     await runs.take(own);
     expect(bbFake.spawns).toBe(2);
     expect(runs.run(guest.id)!.thread_id).not.toBe(runs.run(own.id)!.thread_id);
+  });
+});
+
+describe("provider failures, stalls, cancels (review round 3)", () => {
+  test("the turn failed and provider-retry continued it: the call waits, shows the retry, then posts the real answer", async () => {
+    const runs = makeRuns();
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    const t = runs.run(inv.id)!.thread_id!;
+    bbFake.finish(t, null, "failed"); // provider overload
+    const failedReq = bbFake.lastRequest(t);
+    bbFake.decisions.set(failedReq, { kind: "retry", sendAt: Date.now() + 60_000 });
+    await runs.check(t);
+    expect(runs.run(inv.id)!.status).toBe("running");
+    expect(room.invocation(inv.id)).toMatchObject({ status: "running" });
+    expect(room.invocation(inv.id)!.error).toContain("повтор в");
+    expect(finals(inv.root_id)).toHaveLength(0);
+    bbFake.retry(t, failedReq); // "Please continue."
+    await answer(runs, t, "настоящий ответ");
+    expect(finals(inv.root_id).map((m) => m.text)).toEqual(["настоящий ответ"]);
+    expect(status(inv.id)).toBe("done");
+  });
+
+  test("a failed turn waits up to a minute for provider-retry's decision, then fails", async () => {
+    let shift = 0;
+    const runs = makeRuns({ now: () => Date.now() + shift });
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    const t = runs.run(inv.id)!.thread_id!;
+    bbFake.finish(t, null, "failed");
+    await runs.check(t);
+    expect(runs.run(inv.id)!.status).toBe("running"); // no decision yet
+    shift = 61_000;
+    await runs.check(t);
+    expect(status(inv.id)).toBe("failed");
+  });
+
+  test("a turn that stops without completing is closed after the stall timeout, unless a retry is queued", async () => {
+    let shift = 0;
+    const runs = makeRuns({ now: () => Date.now() + shift });
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    const t = runs.run(inv.id)!.thread_id!;
+    bbFake.vanish(t);
+    shift = STALL_MS + 1000;
+    bbFake.threads.get(t)!.retryRows = 1; // something is still queued in the thread
+    await runs.check(t);
+    expect(runs.run(inv.id)!.status).toBe("running");
+    bbFake.threads.get(t)!.retryRows = 0;
+    await runs.check(t);
+    expect(status(inv.id)).toBe("failed");
+    expect(finals(inv.root_id)[0]!.text).toContain("оборвался");
+  });
+
+  test("the owner's message steered into the call's turn: nothing of it reaches the channel", async () => {
+    const runs = makeRuns();
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    const t = runs.run(inv.id)!.thread_id!;
+    bbFake.steer(t);
+    await answer(runs, t, "ответ на оба вопроса, включая личный");
+    expect(status(inv.id)).toBe("failed");
+    const texts = finals(inv.root_id).map((m) => m.text).join("\n");
+    expect(texts).not.toContain("личный");
+    expect(texts).toContain("ввод хозяина");
+  });
+
+  test("the owner cancels a stuck call: its turn stops, nothing is posted for it, the next call of the branch starts", async () => {
+    const runs = makeRuns();
+    const a = await call("@kot-dev раз");
+    await runs.take(a);
+    const b = await call("@kot-dev два", a.root_id);
+    await runs.take(b);
+    const t = runs.run(a.id)!.thread_id!;
+    const { invocation } = await kotClient.cancel(a.id);
+    await runs.closedInRoom(invocation); // the plugin gets this as an invocation.updated event
+    expect(invocation).toMatchObject({ status: "failed", error: "отменено хозяином" });
+    expect(runs.run(a.id)!.status).toBe("failed");
+    expect(bbFake.stopped).toEqual([t]);
+    expect(runs.run(b.id)!.status).toBe("running");
+    await answer(runs, t, "ответ два");
+    expect(finals(a.root_id).map((m) => m.text)).toEqual(["ответ два"]);
+  });
+
+  test("the room admin cancels a call (team-admin invocation cancel)", async () => {
+    const runs = makeRuns();
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    await runs.closedInRoom(room.closeInvocation(inv.id, "отменено администратором"));
+    expect(runs.run(inv.id)!.status).toBe("failed");
+    await expect(vasyaClient.cancel(inv.id)).rejects.toThrow("only the agent's owner");
+  });
+
+  test("a call of an unknown seat (another Mac, or before 0.3) is closed after a day", async () => {
+    const inv = await call("@kot-dev глянь");
+    await kotClient.claim(inv.id, "seat_gone");
+    await kotClient.setStatus(inv.id, "running");
+    await makeRuns({ now: () => Date.now() + 60 * 60_000 }).recover();
+    expect(status(inv.id)).toBe("running");
+    await makeRuns({ now: () => Date.now() + 25 * 3600_000 }).recover();
+    expect(status(inv.id)).toBe("failed");
   });
 });

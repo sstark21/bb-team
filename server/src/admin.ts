@@ -7,7 +7,10 @@
 //   member rotate <name> [--env]          new token, old one stops working
 //   channel add <name> [topic]
 //   channel list
-//   agents                                agents and their owners
+//   agents [--open]                       agents and their owners (--open: only those open to the team)
+//   agent close <handle>                  answer only the owner (and drop queued guest calls)
+//   invocations [--open]                  recent calls, or the ones taken but not finished
+//   invocation cancel <id> [reason]       close a stuck call; the owner's bb stops its turn
 //   backup                                run the daily backup now
 import { join } from "node:path";
 import { runBackup } from "./backup";
@@ -17,9 +20,10 @@ const dataDir = process.env.TEAM_DATA_DIR ?? "./data";
 const backupDir = process.env.TEAM_BACKUP_DIR ?? join(dataDir, "backups");
 const publicUrl = process.env.TEAM_PUBLIC_URL ?? "http://127.0.0.1:8787";
 
-const [area, cmd, ...rest] = process.argv.slice(2);
-const flag = (f: string) => rest.includes(f);
-const pos = rest.filter((a) => !a.startsWith("--"));
+const argv = process.argv.slice(2);
+const flag = (f: string) => argv.includes(f);
+const [area, cmd, ...rest] = argv.filter((a) => !a.startsWith("--"));
+const pos = rest;
 const date = (ms: number | null) => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "-");
 
 const room = new Room(join(dataDir, "team.sqlite"));
@@ -44,12 +48,25 @@ try {
   } else if (area === "channel" && cmd === "list") {
     for (const c of room.channels()) console.log(`#${c.name.padEnd(20)} agents: ${c.agent_ids.map((a) => "@" + (room.agent(a)?.handle ?? a)).join(" ") || "-"}`);
   } else if (area === "agents") {
-    for (const a of room.agents()) console.log(`@${a.handle.padEnd(20)} owner ${room.member(a.owner_id)?.name ?? a.owner_id}  ${a.policy}${a.removed_at ? "  removed" : ""}  ${a.title}`);
+    for (const a of room.agents().filter((x) => !flag("--open") || (x.policy === "all" && !x.removed_at))) console.log(`@${a.handle.padEnd(20)} owner ${room.member(a.owner_id)?.name ?? a.owner_id}  ${a.policy}${a.removed_at ? "  removed" : ""}  ${a.title}`);
+  } else if (area === "agent" && cmd === "close" && pos[0]) {
+    const a = room.agentByHandle(pos[0].replace(/^@/, ""));
+    if (!a) throw new Error(`no agent ${pos[0]}`);
+    room.updateAgent(room.member(a.owner_id)!, a.handle, { policy: "owner" });
+    console.log(`@${a.handle}: answers only its owner now`);
+  } else if (area === "invocations") {
+    const list = flag("--open") ? room.recentInvocations(10_000).filter((i) => ["delivered", "running", "needs_owner"].includes(i.status)) : room.recentInvocations(50);
+    for (const i of list)
+      console.log(`${i.id}  ${i.status.padEnd(11)} ${date(i.updated_at)}  @${room.agent(i.agent_id)?.handle ?? "?"}  owner ${room.member(i.owner_id)?.name ?? "?"}  seat ${i.claimed_by ?? "-"}${i.error ? `  ${i.error}` : ""}`);
+    if (!list.length) console.log("no calls");
+  } else if (area === "invocation" && cmd === "cancel" && pos[0]) {
+    const inv = room.closeInvocation(pos[0], pos.slice(1).join(" ") || "отменено администратором");
+    console.log(`${inv.id} ${inv.status}${inv.error ? `: ${inv.error}` : ""}`);
   } else if (area === "backup") {
     const r = runBackup(room, dataDir, backupDir);
     console.log(`${r.db}\nfiles copied: ${r.filesCopied}, pruned: ${r.pruned.join(", ") || "-"}`);
   } else {
-    console.log("usage: team-admin member add|list|revoke|rotate … | channel add|list … | agents | backup");
+    console.log("usage: team-admin member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup");
     process.exitCode = area ? 1 : 0;
   }
 } catch (e) {

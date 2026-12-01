@@ -26,6 +26,8 @@ export type CliDeps = {
   /** True when the directory is (inside) the workspace of a thread started by the team plugin. */
   insideTeamWorkspace: (cwd: string) => Promise<boolean>;
   reconnect: () => Promise<void>;
+  /** The owner gives up on a call of their own agent (a stuck branch). */
+  cancel: (invocationId: string) => Promise<{ id: string; status: string; error: string | null }>;
 };
 
 const ok = (s: string) => ({ exitCode: 0, stdout: s.endsWith("\n") ? s : `${s}\n` });
@@ -93,6 +95,14 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
             rows.map((m) => `${m.id}${m.root_id ? ` ↳${m.root_id}` : ""}  ${time(m.created_at)}  ${d.author(m)}: ${oneLine(m.text, 200)}${m.files.length ? `  [${m.files.map((f) => f.name).join(", ")}]` : ""}`).join("\n") ||
               "no messages",
           );
+        },
+      }),
+      cancel: cliCommand({
+        summary: "Cancel a call of your own agent (unblocks its branch); the room admin uses team-admin invocation cancel",
+        positionals: [{ name: "invocation", description: "Call id (inv_…), see bb team status", required: true }],
+        run: async ({ positionals }) => {
+          const inv = await d.cancel(positionals.invocation);
+          return ok(`${inv.id} ${inv.status}${inv.error ? `: ${inv.error}` : ""}`);
         },
       }),
       agents: cliCommand({ summary: "All agents and owners; mine with project", run: () => ok(d.agentsText() || "no agents") }),

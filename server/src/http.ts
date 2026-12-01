@@ -4,7 +4,7 @@
 // /api/ws authenticates with its first message {type:"auth", token, since}
 // so the token never lands in a URL or proxy log.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
@@ -152,21 +152,22 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       const buf = new Uint8Array(await req.arrayBuffer());
       if (!buf.length) throw new RoomError(400, "empty file");
       if (buf.length > MAX_FILE_BYTES) throw new RoomError(413, "file too large");
-      room.checkUploadQuota(me, buf.length); // checked before any byte is written
       const sha = createHash("sha256").update(buf).digest("hex");
+      // The record goes first: quota check and insert run without an await between them,
+      // so two parallel uploads cannot both slip under the quota, and a refused upload
+      // never touches the disk. Bytes are written only if this content is new.
+      const file = room.addFile(me, { sha256: sha, name, mime: req.headers.get("content-type") ?? "application/octet-stream", size: buf.length });
       const path = filePath(opts.dataDir, sha);
-      const fresh = !existsSync(path);
-      if (fresh) {
-        mkdirSync(join(opts.dataDir, "files", sha.slice(0, 2)), { recursive: true });
-        await Bun.write(path, buf);
+      if (!existsSync(path)) {
+        try {
+          mkdirSync(join(opts.dataDir, "files", sha.slice(0, 2)), { recursive: true });
+          await Bun.write(path, buf);
+        } catch (e) {
+          room.removeFile(file.id);
+          throw e;
+        }
       }
-      try {
-        const file = room.addFile(me, { sha256: sha, name, mime: req.headers.get("content-type") ?? "application/octet-stream", size: buf.length });
-        return json({ file }, 201);
-      } catch (e) {
-        if (fresh && !room.shaInUse(sha)) rmSync(path, { force: true }); // a refused upload leaves nothing behind
-        throw e;
-      }
+      return json({ file }, 201);
     }
     if (m === "GET" && (mm = p.match(/^\/api\/files\/(f_[0-9a-f]+)$/))) {
       const f = room.file(mm[1]!);
@@ -191,6 +192,11 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     }
     if (m === "GET" && p === "/api/invocations/pending") return json({ invocations: room.pendingFor(me) });
     if (m === "GET" && p === "/api/invocations") return json({ invocations: room.recentInvocations() });
+    if (m === "GET" && p === "/api/invocations/open") return json({ invocations: room.openFor(me) });
+    if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/cancel$/))) {
+      const b = await body();
+      return json({ invocation: room.cancelInvocation(me, mm[1]!, typeof b.reason === "string" ? b.reason : null) });
+    }
     if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/claim$/))) {
       const b = req.headers.get("content-type")?.includes("json") ? await body() : {};
       const seat = typeof b.seat === "string" && /^[a-z0-9_-]{8,64}$/i.test(b.seat) ? b.seat : null;

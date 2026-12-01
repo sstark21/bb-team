@@ -67,6 +67,26 @@ function Avatar({ name, agent }: { name: string; agent: boolean }) {
   );
 }
 
+/** The agent's owner gives up on a stuck call; its branch goes on. */
+function CancelButton({ id, rpc }: { id: string; rpc: Rpc }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      className="rounded px-1 underline decoration-dotted hover:text-foreground disabled:opacity-50"
+      title="Отменить вызов: тред агента остановится, следующие вызовы ветки пойдут дальше"
+      onClick={() => {
+        if (!window.confirm("Отменить этот вызов агента?")) return;
+        setBusy(true);
+        rpc.call("cancel", { invocationId: id }).finally(() => setBusy(false));
+      }}
+    >
+      отменить
+    </button>
+  );
+}
+
 export function MessageView({
   m,
   rpc,
@@ -106,8 +126,11 @@ export function MessageView({
         {invocations.length ? (
           <div className="mt-1 flex flex-col gap-0.5">
             {invocations.map((i) => (
-              <div key={i.id} className={`text-xs ${i.status === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
-                <span className="font-medium">@{i.agent}</span> · {invocationText(i)}
+              <div key={i.id} className={`flex items-baseline gap-2 text-xs ${i.status === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
+                <span>
+                  <span className="font-medium">@{i.agent}</span> · {invocationText(i)}
+                </span>
+                {i.can_cancel ? <CancelButton id={i.id} rpc={rpc} /> : null}
               </div>
             ))}
           </div>

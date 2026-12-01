@@ -31,7 +31,7 @@ export function invocationText(i: PageInvocation): string {
     case "needs_owner":
       return `ждёт подтверждения @${i.owner} в его bb`;
     case "running":
-      return "работает в bb хозяина";
+      return i.error ? `работает в bb хозяина · ${i.error}` : "работает в bb хозяина";
     case "done":
       return "ответил";
     case "failed":

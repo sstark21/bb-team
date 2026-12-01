@@ -133,6 +133,14 @@ export class RoomClient {
   invocations() {
     return this.call(invocationsResult, "GET", "/api/invocations");
   }
+  /** This owner's calls that are taken but not finished (all of them, not the last 200 of the room). */
+  openInvocations() {
+    return this.call(invocationsResult, "GET", "/api/invocations/open");
+  }
+  /** Close a call: its owner (or the room admin) gives up on it. */
+  cancel(id: string, reason?: string) {
+    return this.call(z.object({ invocation: invocationSchema }), "POST", `/api/invocations/${encodeURIComponent(id)}/cancel`, { reason: reason ?? null });
+  }
   /** `seat` identifies this bb install: a repeated claim by the same seat succeeds again. */
   claim(id: string, seat?: string) {
     return this.call(claimResult, "POST", `/api/invocations/${encodeURIComponent(id)}/claim`, seat ? { seat } : {});
@@ -143,7 +151,7 @@ export class RoomClient {
 }
 
 /** What the run lifecycle needs from the room; RoomClient implements it, tests wrap it. */
-export type RoomPort = Pick<RoomClient, "claim" | "setStatus" | "post" | "thread" | "download" | "invocations">;
+export type RoomPort = Pick<RoomClient, "claim" | "setStatus" | "post" | "thread" | "download" | "invocations" | "openInvocations">;
 
 export type ReadyInfo = { me: Member; server: ServerInfo; last_event_id: number };
 export type ConnectionHandlers = {

@@ -44,7 +44,8 @@ import {
   type ServerInfo,
   type Agent,
 } from "./lib/client";
-import { Runs, type Preset, type ThreadsPort, type TurnState } from "./lib/runs";
+import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/runs";
+import { findTurn, type TurnEvent } from "./lib/turns";
 
 export const PLUGIN_VERSION: string = pkg.version;
 export const TEAM_DIR = join(homedir(), ".bb", "plugins", "team");
@@ -65,7 +66,7 @@ const localAgentSchema = z.object({
 export const pageMessageSchema = messageSchema.extend({ author: z.string(), reply_count: z.number(), last_reply_at: z.number().nullable() });
 export const pageInvocationSchema = invocationSchema
   .pick({ id: true, agent_id: true, owner_id: true, root_id: true, message_id: true, status: true, error: true, created_at: true, updated_at: true })
-  .extend({ agent: z.string(), owner: z.string(), owner_online: z.boolean() });
+  .extend({ agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean() });
 export const teamStateSchema = z.object({
   configured: z.boolean(),
   url: z.string().nullable(),
@@ -112,6 +113,7 @@ export const rpcContract = defineRpcContract({
   },
   removeAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
   reconnect: { input: z.object({}).strict(), output: message },
+  cancel: { input: z.object({ invocationId: z.string() }).strict(), output: message },
 });
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -171,6 +173,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     `ALTER TABLE runs ADD COLUMN needs_owner INTEGER NOT NULL DEFAULT 0`,
     `CREATE TABLE seat (id TEXT NOT NULL)`,
     `INSERT INTO seat (id) VALUES (lower(hex(randomblob(12))))`,
+    `ALTER TABLE runs ADD COLUMN note TEXT`,
   ]);
   /** This bb install's id in the room: which seat took a call. */
   const seat = (db.prepare(`SELECT id FROM seat LIMIT 1`).get() as { id: string }).id;
@@ -241,43 +244,22 @@ export default function teamPlugin(bb: BbPluginApi) {
 
   // ---------------------------------------------------------------- bb threads for the run lifecycle
 
-  /**
-   * Find this call's own turn in the thread's event log: the request whose
-   * input carries the call id, the turn that accepted it, that turn's last
-   * agent message and its completion. Other turns (the owner's, other calls)
-   * are ignored.
-   */
-  const EVENT_PAGE = 100; // bb's maximum page of thread events
-  type Ev = { seq: number; type: string; scope?: { kind: string; turnId?: string }; data: Record<string, unknown> };
-  async function turnOf(threadId: string, invocationId: string, afterSeq: number): Promise<TurnState> {
-    let cursor = afterSeq;
-    let requestId: string | null = null;
-    let turnId: string | null = null;
-    let text: string | null = null;
-    for (;;) {
-      const page = (await bb.sdk.threads.events.list({
-        threadId,
-        afterSeq: String(cursor),
-        order: "asc",
-        limit: String(EVENT_PAGE),
-        types: ["client/turn/requested", "client/turn/rejected", "turn/input/accepted", "item/completed", "turn/completed"],
-      })) as unknown as Ev[];
-      for (const e of page) {
-        cursor = e.seq;
-        const d = e.data;
-        if (e.type === "client/turn/requested" && !requestId && JSON.stringify(d.input ?? "").includes(invocationId)) requestId = String(d.requestId);
-        else if (e.type === "client/turn/rejected" && requestId && d.requestId === requestId) return { state: "failed", error: `bb отклонил запрос: ${String(d.message ?? d.reason ?? "")}` };
-        else if (e.type === "turn/input/accepted" && requestId && !turnId && d.clientRequestId === requestId) turnId = e.scope?.turnId ?? null;
-        else if (e.type === "item/completed" && turnId && e.scope?.turnId === turnId) {
-          const item = d.item as { type?: string; text?: string } | undefined;
-          if (item?.type === "agentMessage" && typeof item.text === "string") text = item.text;
-        } else if (e.type === "turn/completed" && turnId && e.scope?.turnId === turnId)
-          return d.status === "completed" ? { state: "done", text } : { state: "failed", error: `ход агента завершился: ${String(d.status)}` };
-      }
-      if (page.length < EVENT_PAGE) break;
-    }
-    return requestId ? (turnId ? { state: "running" } : { state: "requested" }) : { state: "absent" };
-  }
+  /** This call's turn in the thread's event log (lib/turns.ts), read page by page. */
+  const turnOf = (threadId: string, invocationId: string, afterSeq: number) =>
+    findTurn(
+      async ({ afterSeq: after, limit, types }) =>
+        (await bb.sdk.threads.events.list({ threadId, afterSeq: String(after), order: "asc", limit: String(limit), types: types as never })) as unknown as TurnEvent[],
+      invocationId,
+      afterSeq,
+    );
+
+  const retryDecisionSchema = z
+    .object({
+      requestId: z.string(),
+      decision: z.union([z.object({ kind: z.literal("retry"), sendAt: z.number() }).passthrough(), z.object({ kind: z.literal("decline"), reason: z.string().optional() }).passthrough()]),
+    })
+    .passthrough()
+    .nullable();
 
   const threads: ThreadsPort = {
     async spawn({ projectId, exec, input, title, metadata }) {
@@ -310,6 +292,22 @@ export default function teamPlugin(bb: BbPluginApi) {
     },
     async pendingInteractions(threadId) {
       return (await bb.sdk.threads.interactions.list({ threadId })).length;
+    },
+    async queued(threadId) {
+      return (await bb.sdk.threads.queue.list({ threadId })).length;
+    },
+    async retryDecision(threadId, requestId): Promise<RetryDecision | null> {
+      // provider-retry owns failed turns; its decision says whether a retry is queued
+      try {
+        const d = await bb.sdk.plugins.callRpc({ pluginId: "provider-retry", method: "decision.get", input: { threadId }, outputSchema: retryDecisionSchema });
+        if (!d || d.requestId !== requestId) return null;
+        return d.decision.kind === "retry" ? { kind: "retry", sendAt: d.decision.sendAt } : { kind: "decline", reason: d.decision.reason ?? "provider-retry" };
+      } catch {
+        return null; // provider-retry is disabled or unreachable: the wait ends after a minute
+      }
+    },
+    async stop(threadId) {
+      await bb.sdk.threads.stop({ threadId });
     },
     async findSpawned(projectId, invocationId) {
       for (let offset = 0; ; offset += 200) {
@@ -390,7 +388,10 @@ export default function teamPlugin(bb: BbPluginApi) {
         break;
       case "invocation.updated":
         upsertInvocation(e.payload.invocation);
-        if (snap.me && e.payload.invocation.owner_id === snap.me.id && e.payload.invocation.status === "queued") void runs.take(e.payload.invocation);
+        if (snap.me && e.payload.invocation.owner_id === snap.me.id) {
+          if (e.payload.invocation.status === "queued") void runs.take(e.payload.invocation);
+          else void runs.closedInRoom(e.payload.invocation); // cancelled by the owner or the admin
+        }
         break;
       case "agent.updated": {
         const a = e.payload.agent;
@@ -481,7 +482,8 @@ export default function teamPlugin(bb: BbPluginApi) {
   /** Workspace paths of team threads (they do not move; cached per thread). */
   const workspaceOf = new Map<string, string | null>();
   async function insideTeamWorkspace(cwd: string): Promise<boolean> {
-    const threadsOfTeam = (db.prepare(`SELECT DISTINCT thread_id FROM conversations`).all() as { thread_id: string }[]).map((r) => r.thread_id);
+    // Only guest worktrees: an owner-mode thread works in the project's main checkout, where the owner's own threads post too.
+    const threadsOfTeam = (db.prepare(`SELECT DISTINCT thread_id FROM conversations WHERE mode = 'guest'`).all() as { thread_id: string }[]).map((r) => r.thread_id);
     for (const id of threadsOfTeam) {
       if (!workspaceOf.has(id)) {
         try {
@@ -614,6 +616,8 @@ export default function teamPlugin(bb: BbPluginApi) {
     agent: agentById(i.agent_id)?.handle ?? "?",
     owner: memberById(i.owner_id)?.name ?? "?",
     owner_online: online.includes(i.owner_id),
+    // the owner may give up on a call of their own agent that is not finished
+    can_cancel: i.owner_id === snap.me?.id && i.status !== "done" && i.status !== "failed",
   });
   const unread = async (ch: Channel) => {
     const read = (await bb.storage.kv.get<number>(`read:${ch.id}`)) ?? 0;
@@ -759,6 +763,15 @@ export default function teamPlugin(bb: BbPluginApi) {
       changed();
       return { message: `@${handle} удалён` };
     },
+    cancel: async ({ invocationId }) => {
+      const c = needClient();
+      try {
+        await c.cancel(invocationId);
+      } catch (e) {
+        throw asRefusal(e);
+      }
+      return { message: "вызов отменён" };
+    },
     reconnect: async () => {
       await connect();
       return { message: "переподключаюсь" };
@@ -804,6 +817,10 @@ export default function teamPlugin(bb: BbPluginApi) {
       },
       insideTeamThread,
       insideTeamWorkspace,
+      cancel: async (id) => {
+        if (!client) throw new Error("not configured: see bb team status");
+        return (await client.cancel(id)).invocation;
+      },
       reconnect: connect,
     }),
   );

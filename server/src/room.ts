@@ -13,7 +13,7 @@ export { MAX_CHAIN_DEPTH, MAX_TEXT };
 export type { Agent, Channel, FileMeta, Invocation, InvocationStatus, Member, Message, Skip };
 export type RoomEvent = RawRoomEvent;
 
-export const SERVER_VERSION = "0.3.0";
+export const SERVER_VERSION = "0.4.0";
 export const MIN_PLUGIN_VERSION = "0.3.0";
 /** Invocations of one agent per hour by people other than its owner. */
 export const GUEST_CALLS_PER_HOUR = 20;
@@ -102,6 +102,7 @@ export class Room {
     }
     for (const s of AFTER_COLUMNS) this.db.exec(s);
     if (!this.instance()) this.newInstance();
+    this.closePreSeatCalls();
     if (!this.channelByName("general")) this.db.query(`INSERT INTO channels (id, name, topic, created_at) VALUES (?, 'general', 'Общий канал команды', ?)`).run(id("ch"), this.now());
   }
 
@@ -121,6 +122,20 @@ export class Room {
     const v = randomBytes(8).toString("hex");
     this.db.query(`INSERT INTO meta (key, value) VALUES ('instance', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(v);
     return v;
+  }
+
+  /**
+   * Once: calls taken before 0.3 have no seat, so no bb would ever close them
+   * as lost. They are closed here with a note.
+   */
+  private closePreSeatCalls() {
+    if (this.db.query(`SELECT 1 FROM meta WHERE key = 'pre_seat_calls_closed'`).get()) return;
+    const open = this.db.query(`SELECT id FROM invocations WHERE claimed_by IS NULL AND status IN ('delivered', 'running', 'needs_owner')`).all() as { id: string }[];
+    for (const { id } of open) {
+      this.db.query(`UPDATE invocations SET status = 'failed', error = ?, updated_at = ? WHERE id = ?`).run("закрыт при обновлении сервера: вызов был взят старой версией плагина", this.now(), id);
+      this.emit("invocation.updated", { invocation: this.invocation(id)! });
+    }
+    this.db.query(`INSERT INTO meta (key, value) VALUES ('pre_seat_calls_closed', ?)`).run(String(open.length));
   }
 
   /** Called when a member's token stops working (revoke, rotate); the HTTP layer closes their sockets. */
@@ -214,6 +229,11 @@ export class Room {
     if (patch.policy !== undefined) {
       if (patch.policy !== "all" && patch.policy !== "owner") throw new RoomError(400, "policy is all or owner");
       this.db.query(`UPDATE agents SET policy = ? WHERE id = ?`).run(patch.policy, a.id);
+      // Closing an agent also drops guest calls nobody has taken yet.
+      if (patch.policy === "owner") {
+        const queued = this.db.query(`SELECT id FROM invocations WHERE agent_id = ? AND status = 'queued' AND NOT (requested_by_kind = 'member' AND requested_by_id = owner_id)`).all(a.id) as { id: string }[];
+        for (const q of queued) this.closeInvocation(q.id, "агент закрыт хозяином для команды");
+      }
     }
     const agent = this.agentByHandle(a.handle)!;
     this.emit("agent.updated", { agent });
@@ -300,6 +320,10 @@ export class Room {
   checkUploadQuota(uploader: Member, size: number) {
     const used = (this.db.query(`SELECT COALESCE(SUM(size), 0) n FROM files WHERE uploader_id = ? AND created_at > ?`).get(uploader.id, this.now() - 86400_000) as { n: number }).n;
     if (used + size > UPLOAD_BYTES_PER_DAY) throw new RoomError(429, "upload quota: 1 GB per 24 hours");
+  }
+  /** Drop a file record whose bytes could not be written. */
+  removeFile(id: string) {
+    this.db.query(`DELETE FROM files WHERE id = ?`).run(id);
   }
   /** Any file record still points at these bytes. */
   shaInUse(sha: string): boolean {
@@ -494,6 +518,30 @@ export class Room {
     // done and failed are final: a late "running" never reopens a finished call
     if ((inv.status === "done" || inv.status === "failed") && status !== inv.status) return inv;
     this.db.query(`UPDATE invocations SET status = ?, error = ?, updated_at = ? WHERE id = ?`).run(status, error?.slice(0, 2000) ?? null, this.now(), inv.id);
+    const fresh = this.invocation(inv.id)!;
+    this.emit("invocation.updated", { invocation: fresh });
+    return fresh;
+  }
+
+  /** Calls of this owner that are taken but not finished. */
+  openFor(owner: Member): Invocation[] {
+    return this.db.query(`SELECT * FROM invocations WHERE owner_id = ? AND status IN ('delivered', 'running', 'needs_owner') ORDER BY created_at`).all(owner.id) as Invocation[];
+  }
+
+  /** The owner of the agent, or a room admin, gives up on a call. */
+  cancelInvocation(by: Member, invocationId: string, reason?: string | null): Invocation {
+    const inv = this.invocation(invocationId);
+    if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
+    if (inv.owner_id !== by.id && !by.is_admin) throw new RoomError(403, "only the agent's owner or an admin can cancel a call");
+    return this.closeInvocation(inv.id, reason?.slice(0, 300) || (inv.owner_id === by.id ? "отменено хозяином" : "отменено администратором"));
+  }
+
+  /** Close a call as failed with a reason (no-op if it is already finished). */
+  closeInvocation(invocationId: string, reason: string): Invocation {
+    const inv = this.invocation(invocationId);
+    if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
+    if (inv.status === "done" || inv.status === "failed") return inv;
+    this.db.query(`UPDATE invocations SET status = 'failed', error = ?, updated_at = ? WHERE id = ?`).run(reason, this.now(), inv.id);
     const fresh = this.invocation(inv.id)!;
     this.emit("invocation.updated", { invocation: fresh });
     return fresh;

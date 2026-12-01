@@ -8,16 +8,21 @@
 // - running:  the call's own turn is queued or working in the bb thread
 // - replying: the outcome is stored and is being posted to the channel
 //
-// A call is settled only by ITS OWN turn: the plugin finds the turn whose
-// request carries the call's id in the thread's event log and takes the
-// answer from that turn. An idle thread, another call's turn or the owner
-// typing into the agent's thread never settles a call.
+// A call is settled only by ITS OWN turn (lib/turns.ts): the request that
+// carries the call's id, and bb's retries of it. An idle thread, another
+// call's turn or the owner typing into the agent's thread never settles a
+// call. A failed attempt waits for provider-retry's decision; a turn that
+// stalls without completing is closed after STALL_MS; the owner or the room
+// admin can cancel a call at any time.
 //
 // One conversation (channel, thread root, agent, mode) has at most one call in
 // starting/running at a time, and calls of one conversation start in order.
 import type { Directory, LocalAgentConfig, RunMode } from "./agent";
 import { buildPrompt, channelReply, conversationKey, execution, runMode, scrubSecrets } from "./agent";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
+import type { TurnState } from "./turns";
+
+export type { TurnState };
 
 /** The subset of better-sqlite3 (bb.storage.database) and bun:sqlite used here. */
 export type Db = {
@@ -28,7 +33,7 @@ export type Db = {
 export const RUNS_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS conversations (key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mode TEXT NOT NULL, channel_id TEXT NOT NULL, root_id INTEGER NOT NULL, agent_id TEXT NOT NULL, seen_up_to INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS conversations_thread ON conversations (thread_id)`,
-  `CREATE TABLE IF NOT EXISTS runs (invocation_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, outcome TEXT, reply TEXT, posted_id INTEGER, attempts INTEGER NOT NULL DEFAULT 0, after_seq INTEGER NOT NULL DEFAULT 0, replying_at INTEGER, needs_owner INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS runs (invocation_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, outcome TEXT, reply TEXT, posted_id INTEGER, attempts INTEGER NOT NULL DEFAULT 0, after_seq INTEGER NOT NULL DEFAULT 0, replying_at INTEGER, needs_owner INTEGER NOT NULL DEFAULT 0, note TEXT)`,
   `CREATE INDEX IF NOT EXISTS runs_conv ON runs (conv_key, status)`,
 ];
 
@@ -50,16 +55,10 @@ export type RunRow = {
   replying_at: number | null;
   /** The thread waits for the owner's approval; the room shows it. */
   needs_owner: number;
+  /** What the room was last told about a running call (a provider retry, say). */
+  note: string | null;
 };
 export type ConvRow = { key: string; thread_id: string; mode: RunMode; channel_id: string; root_id: number; agent_id: string; seen_up_to: number; created_at: number; updated_at: number };
-
-/** Where a call's own turn stands in its bb thread. */
-export type TurnState =
-  | { state: "absent" } // no request with this call's id yet
-  | { state: "requested" } // requested, waiting to start (queued behind another turn)
-  | { state: "running" } // the turn accepted the request and works
-  | { state: "done"; text: string | null }
-  | { state: "failed"; error: string };
 
 /** What the lifecycle needs from bb; server.ts implements it with bb.sdk, tests with a fake. */
 export type ThreadsPort = {
@@ -75,11 +74,19 @@ export type ThreadsPort = {
   turn(threadId: string, invocationId: string, afterSeq: number): Promise<TurnState>;
   /** Approvals or questions waiting for the owner in this thread. */
   pendingInteractions(threadId: string): Promise<number>;
+  /** Rows queued in the thread (a scheduled retry, a waiting message). */
+  queued(threadId: string): Promise<number>;
+  /** provider-retry's decision for a failed request of this thread, or null if it has none (yet). */
+  retryDecision(threadId: string, requestId: string): Promise<RetryDecision | null>;
+  /** Stop the thread's current turn (a cancelled call). */
+  stop(threadId: string): Promise<void>;
   /** A team thread of this project spawned for this invocation (after a crash mid-spawn). */
   findSpawned(projectId: string, invocationId: string): Promise<string | null>;
   upload(projectId: string, bytes: Uint8Array, name: string, mime: string): Promise<Record<string, unknown>>;
   projectHost(projectId: string): Promise<{ exists: boolean; hostId: string | null }>;
 };
+
+export type RetryDecision = { kind: "retry"; sendAt: number } | { kind: "decline"; reason: string };
 
 export type Preset = { provider?: string; model?: string; reasoning?: string; permission?: string };
 
@@ -111,12 +118,22 @@ const GIVE_UP_MS = 24 * 3600_000;
 const ORPHAN_MS = 120_000;
 /** The thread is idle and the call's request never showed up in it (the queued message was removed). */
 const LOST_PROMPT_MS = 10 * 60_000;
+/** A failed attempt waits this long for provider-retry's decision (its own guidance: at most a minute). */
+const DECISION_WAIT_MS = 60_000;
+/** Nothing happened in the call's turn for this long, the thread is not working and nothing is queued: it stalled. */
+export const STALL_MS = 10 * 60_000;
+/** A call another seat (or no seat, before 0.3) took is closed as lost after this long. */
+const FOREIGN_ORPHAN_MS = 24 * 3600_000;
+/** How often the room's open calls are compared with this bb's (startup always looks). */
+const ORPHAN_SCAN_MS = 10 * 60_000;
 
 export class Runs {
   private chains = new Map<string, Promise<void>>();
   private claiming = new Set<string>();
   private checking = new Set<string>();
+  private recheck = new Set<string>();
   private recovered = false;
+  private lastOrphanScan = 0;
   private readonly now: () => number;
 
   constructor(private readonly d: RunsDeps) {
@@ -283,7 +300,12 @@ export class Runs {
       }
       this.recordConversation(key, threadId, mode, inv, seen);
     }
-    this.set(inv.id, { status: "running", thread_id: threadId });
+    if (!this.set(inv.id, { status: "running", thread_id: threadId }, "starting")) {
+      // cancelled in the room while it was starting
+      this.d.log("cancel", `${inv.id} was closed while starting; its turn is stopped`);
+      await this.d.threads.stop(threadId).catch(() => {});
+      return threadId;
+    }
     await this.report(inv.id, "running");
     this.d.log("run", `${inv.id} @${agent.handle} ${mode} → ${threadId}`);
     this.d.changed?.();
@@ -291,9 +313,9 @@ export class Runs {
   }
 
   /** Progress statuses are cosmetic; the room ignores them once a call is done. */
-  private async report(id: string, status: "running" | "needs_owner") {
+  private async report(id: string, status: "running" | "needs_owner", note: string | null = null) {
     try {
-      const { invocation } = await this.d.room()!.setStatus(id, status);
+      const { invocation } = await this.d.room()!.setStatus(id, status, note);
       this.d.sawInvocation?.(invocation);
     } catch (e) {
       this.d.log("warn", `status ${status} for ${id}: ${errText(e)}`);
@@ -315,48 +337,101 @@ export class Runs {
   /**
    * Something happened in a bb thread (idle, failed, an approval request, a
    * periodic look): settle the calls whose own turn finished there, and keep the
-   * room informed when one waits for the owner.
+   * room informed while one waits for the owner or for a provider retry.
    */
   async check(threadId: string): Promise<void> {
-    if (this.checking.has(threadId)) return; // one look at a time per thread
+    if (this.checking.has(threadId)) {
+      this.recheck.add(threadId); // look again right after the current look
+      return;
+    }
     this.checking.add(threadId);
     try {
-      const running = this.d.db.prepare(`SELECT * FROM runs WHERE thread_id = ? AND status = 'running' ORDER BY created_at`).all(threadId) as RunRow[];
-      for (const r of running) {
-        const inv = JSON.parse(r.payload) as Invocation;
-        const turn = await this.d.threads.turn(threadId, inv.id, r.after_seq);
-        if (turn.state === "done" || turn.state === "failed") {
-          await this.settle(inv, turn.state, turn.state === "done" ? (turn.text ?? "") : turn.error);
-          await this.kick(r.conv_key);
-          continue;
-        }
-        const status = await this.d.threads.status(threadId);
-        if (status === null) {
-          await this.settle(inv, "failed", "тред bb удалён");
-          await this.kick(r.conv_key);
-          continue;
-        }
-        if (turn.state === "running" && status === "error") {
-          await this.settle(inv, "failed", "тред bb завершился с ошибкой");
-          await this.kick(r.conv_key);
-          continue;
-        }
-        if (turn.state === "absent" && status === "idle" && this.now() - r.updated_at > LOST_PROMPT_MS) {
-          await this.settle(inv, "failed", "запрос не дошёл до треда bb (сообщение в очереди удалили?)");
-          await this.kick(r.conv_key);
-          continue;
-        }
-        if (turn.state === "running") {
-          const waiting = (await this.d.threads.pendingInteractions(threadId)) > 0;
-          if (waiting !== !!r.needs_owner) {
-            this.set(inv.id, { needs_owner: waiting ? 1 : 0 }, "running");
-            await this.report(inv.id, waiting ? "needs_owner" : "running");
-          }
-        }
-      }
+      do {
+        this.recheck.delete(threadId);
+        await this.checkOnce(threadId);
+      } while (this.recheck.has(threadId));
     } finally {
       this.checking.delete(threadId);
     }
+  }
+
+  private async checkOnce(threadId: string) {
+    const running = this.d.db.prepare(`SELECT * FROM runs WHERE thread_id = ? AND status = 'running' ORDER BY created_at`).all(threadId) as RunRow[];
+    for (const r of running) {
+      const inv = JSON.parse(r.payload) as Invocation;
+      const close = async (outcome: "done" | "failed", text: string) => {
+        await this.settle(inv, outcome, text);
+        await this.kick(r.conv_key);
+      };
+      const turn = await this.d.threads.turn(threadId, inv.id, r.after_seq);
+      if (turn.state === "done") {
+        await close("done", turn.text ?? "");
+        continue;
+      }
+      if (turn.state === "mixed") {
+        await close("failed", "в ход агента попал ввод хозяина, поэтому ответ не публикуется автоматически. Хозяин может переслать его сам или повторите @.");
+        continue;
+      }
+      const status = await this.d.threads.status(threadId);
+      if (status === null) {
+        await close("failed", "тред bb удалён");
+        continue;
+      }
+      if (turn.state === "failed") {
+        // provider-retry owns failed turns: wait for its decision on this request
+        const decision = await this.d.threads.retryDecision(threadId, turn.requestId);
+        if (decision?.kind === "retry") {
+          const note = `сбой провайдера, повтор в ${new Date(decision.sendAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}`;
+          if (r.note !== note) {
+            this.set(inv.id, { note }, "running");
+            await this.report(inv.id, "running", note);
+          }
+        } else if (decision?.kind === "decline" || this.now() - turn.at > DECISION_WAIT_MS) {
+          await close("failed", decision?.kind === "decline" ? `${turn.error}; повтора не будет (${decision.reason})` : turn.error);
+        }
+        continue;
+      }
+      if (r.note && turn.state === "running") {
+        this.set(inv.id, { note: null }, "running");
+        await this.report(inv.id, "running");
+      }
+      if (turn.state === "absent" && status === "idle" && this.now() - r.updated_at > LOST_PROMPT_MS) {
+        await close("failed", "запрос не дошёл до треда bb (сообщение в очереди удалили?)");
+        continue;
+      }
+      if ((turn.state === "running" || turn.state === "requested") && status !== "active" && this.now() - Math.max(turn.lastAt, r.updated_at) > STALL_MS && (await this.d.threads.queued(threadId)) === 0) {
+        await close("failed", "ход агента оборвался без завершения (нет событий больше 10 минут). Повторите @, если ответ ещё нужен.");
+        continue;
+      }
+      if (turn.state === "running") {
+        const waiting = (await this.d.threads.pendingInteractions(threadId)) > 0;
+        if (waiting !== !!r.needs_owner) {
+          this.set(inv.id, { needs_owner: waiting ? 1 : 0 }, "running");
+          await this.report(inv.id, waiting ? "needs_owner" : "running");
+        }
+      }
+    }
+  }
+
+  /**
+   * The room closed a call this bb still works on (the owner or the admin
+   * cancelled it): stop its turn, drop it here without posting, start the next.
+   */
+  async closedInRoom(inv: Invocation): Promise<void> {
+    if (inv.status !== "done" && inv.status !== "failed") return;
+    const r = this.run(inv.id);
+    if (!r || !["waiting", "starting", "running"].includes(r.status)) return;
+    this.set(inv.id, { status: inv.status, note: inv.error ?? null });
+    if (r.status === "running" && r.thread_id && (await this.d.threads.status(r.thread_id)) === "active") {
+      try {
+        await this.d.threads.stop(r.thread_id);
+      } catch (e) {
+        this.d.log("warn", `stop ${r.thread_id}: ${errText(e)}`);
+      }
+    }
+    this.d.log("cancel", `${inv.id} closed in the room (${inv.error ?? inv.status})`);
+    await this.kick(r.conv_key);
+    this.d.changed?.();
   }
 
   /**
@@ -482,17 +557,27 @@ export class Runs {
     const me = this.d.me();
     const room = this.d.room();
     if (!me || !room) return;
+    if (this.lastOrphanScan && this.now() - this.lastOrphanScan < ORPHAN_SCAN_MS) return;
+    this.lastOrphanScan = this.now();
     let list: Invocation[];
     try {
-      list = (await room.invocations()).invocations;
+      list = (await room.openInvocations()).invocations;
     } catch (e) {
       this.d.log("error", `orphans: ${errText(e)}`);
       return;
     }
     for (const inv of list) {
-      // only calls THIS seat took: another bb of the same owner may be working on its own
-      if (inv.owner_id !== me.id || inv.claimed_by !== this.d.seat) continue;
+      if (inv.owner_id !== me.id) continue;
       if (inv.status !== "delivered" && inv.status !== "running" && inv.status !== "needs_owner") continue;
+      if (inv.claimed_by !== this.d.seat) {
+        // Another seat of this owner may be working on it; after a day (or with no seat at all,
+        // a call taken before 0.3) nobody is, and the branch would wait forever.
+        if (this.now() - inv.updated_at > FOREIGN_ORPHAN_MS) {
+          this.d.log("orphan", `${inv.id} of seat ${inv.claimed_by ?? "none"} is stale`);
+          await this.settle(inv, "failed", "вызов завис в bb хозяина и закрыт по сроку. Повторите @, если ответ ещё нужен.");
+        }
+        continue;
+      }
       const local = this.run(inv.id);
       if (!local && inv.status === "delivered") {
         // claimed by this seat, the answer to the claim was lost: take it now
