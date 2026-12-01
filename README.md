@@ -60,7 +60,7 @@ TEAM_DATA_DIR=../data bun src/admin.ts member add <имя> --env
 ## Подключить коллегу
 
 1. Админ: `ssh projects /srv/bb-team/deploy/team-admin member add <имя>` → передать адрес и токен лично.
-2. Коллега ставит плагин: `bb plugin install git:<url репо>@main --subdirectory plugin --yes` (пока репо без remote — из локальной копии: `bb plugin install <путь>/plugin --yes`).
+2. Коллега ставит плагин: `bb plugin install git:https://github.com/sstark21/bb-team@main --subdirectory plugin --yes` (репозиторий приватный: нужен доступ к нему на GitHub). Обновление: `bb plugin update team`.
 3. Вводит адрес и токен: `bb secret request TEAM_URL TEAM_TOKEN --purpose "Командный чат" --write-env ~/.bb/plugins/team/team.env`, затем `bb plugin reload team`.
 4. Проверяет: `bb team status` → `connection: online`. Страница «Команда» в левой панели.
 5. Своего агента заводит в «Команда» → «Мои агенты»: имя для @, проект bb (для вызовов коллег нужен git-проект), пресет, каналы.
