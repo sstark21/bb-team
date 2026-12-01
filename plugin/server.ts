@@ -44,7 +44,7 @@ import {
   type ServerInfo,
   type Agent,
 } from "./lib/client";
-import { Runs, type Preset, type ThreadsPort } from "./lib/runs";
+import { Runs, type Preset, type ThreadsPort, type TurnState } from "./lib/runs";
 
 export const PLUGIN_VERSION: string = pkg.version;
 export const TEAM_DIR = join(homedir(), ".bb", "plugins", "team");
@@ -166,7 +166,14 @@ export default function teamPlugin(bb: BbPluginApi) {
     `ALTER TABLE runs ADD COLUMN reply TEXT`,
     `ALTER TABLE runs ADD COLUMN posted_id INTEGER`,
     `ALTER TABLE runs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE runs ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE runs ADD COLUMN replying_at INTEGER`,
+    `ALTER TABLE runs ADD COLUMN needs_owner INTEGER NOT NULL DEFAULT 0`,
+    `CREATE TABLE seat (id TEXT NOT NULL)`,
+    `INSERT INTO seat (id) VALUES (lower(hex(randomblob(12))))`,
   ]);
+  /** This bb install's id in the room: which seat took a call. */
+  const seat = (db.prepare(`SELECT id FROM seat LIMIT 1`).get() as { id: string }).id;
 
   // ---------------------------------------------------------------- state
 
@@ -234,6 +241,44 @@ export default function teamPlugin(bb: BbPluginApi) {
 
   // ---------------------------------------------------------------- bb threads for the run lifecycle
 
+  /**
+   * Find this call's own turn in the thread's event log: the request whose
+   * input carries the call id, the turn that accepted it, that turn's last
+   * agent message and its completion. Other turns (the owner's, other calls)
+   * are ignored.
+   */
+  const EVENT_PAGE = 100; // bb's maximum page of thread events
+  type Ev = { seq: number; type: string; scope?: { kind: string; turnId?: string }; data: Record<string, unknown> };
+  async function turnOf(threadId: string, invocationId: string, afterSeq: number): Promise<TurnState> {
+    let cursor = afterSeq;
+    let requestId: string | null = null;
+    let turnId: string | null = null;
+    let text: string | null = null;
+    for (;;) {
+      const page = (await bb.sdk.threads.events.list({
+        threadId,
+        afterSeq: String(cursor),
+        order: "asc",
+        limit: String(EVENT_PAGE),
+        types: ["client/turn/requested", "client/turn/rejected", "turn/input/accepted", "item/completed", "turn/completed"],
+      })) as unknown as Ev[];
+      for (const e of page) {
+        cursor = e.seq;
+        const d = e.data;
+        if (e.type === "client/turn/requested" && !requestId && JSON.stringify(d.input ?? "").includes(invocationId)) requestId = String(d.requestId);
+        else if (e.type === "client/turn/rejected" && requestId && d.requestId === requestId) return { state: "failed", error: `bb отклонил запрос: ${String(d.message ?? d.reason ?? "")}` };
+        else if (e.type === "turn/input/accepted" && requestId && !turnId && d.clientRequestId === requestId) turnId = e.scope?.turnId ?? null;
+        else if (e.type === "item/completed" && turnId && e.scope?.turnId === turnId) {
+          const item = d.item as { type?: string; text?: string } | undefined;
+          if (item?.type === "agentMessage" && typeof item.text === "string") text = item.text;
+        } else if (e.type === "turn/completed" && turnId && e.scope?.turnId === turnId)
+          return d.status === "completed" ? { state: "done", text } : { state: "failed", error: `ход агента завершился: ${String(d.status)}` };
+      }
+      if (page.length < EVENT_PAGE) break;
+    }
+    return requestId ? (turnId ? { state: "running" } : { state: "requested" }) : { state: "absent" };
+  }
+
   const threads: ThreadsPort = {
     async spawn({ projectId, exec, input, title, metadata }) {
       type SpawnInput = NonNullable<Parameters<typeof bb.sdk.threads.spawn>[0]["input"]>;
@@ -242,7 +287,8 @@ export default function teamPlugin(bb: BbPluginApi) {
       return t.id;
     },
     async send(threadId, input) {
-      await bb.sdk.threads.send({ threadId, mode: "auto", input: input as Parameters<typeof bb.sdk.threads.send>[0]["input"] });
+      // queue behind a running turn (the owner's, say); never steer it, or the answer would mix both
+      await bb.sdk.threads.send({ threadId, mode: "queue-if-active", input: input as Parameters<typeof bb.sdk.threads.send>[0]["input"] });
     },
     async alive(threadId) {
       const [t] = await bb.sdk.threads.list({ threadIds: [threadId] });
@@ -255,19 +301,25 @@ export default function teamPlugin(bb: BbPluginApi) {
         return null;
       }
     },
-    async output(threadId) {
-      return (await bb.sdk.threads.output({ threadId })).output;
+    async lastSeq(threadId) {
+      const [last] = (await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1" })) as unknown as { seq: number }[];
+      return last?.seq ?? 0;
+    },
+    async turn(threadId, invocationId, afterSeq) {
+      return turnOf(threadId, invocationId, afterSeq);
+    },
+    async pendingInteractions(threadId) {
+      return (await bb.sdk.threads.interactions.list({ threadId })).length;
     },
     async findSpawned(projectId, invocationId) {
-      const list = await bb.sdk.threads.list({ projectId, originPluginId: bb.pluginId, limit: 200, includeHidden: true });
-      if (!list.length) return null;
-      const meta = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: list.map((t) => t.id) });
-      const hit = meta.threads.find((t) => (t.metadata as { team?: { invocation?: unknown } }).team?.invocation === invocationId);
-      return hit?.threadId ?? null;
-    },
-    async received(threadId, invocationId) {
-      const events = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "100" });
-      return JSON.stringify(events).includes(invocationId);
+      for (let offset = 0; ; offset += 200) {
+        const list = await bb.sdk.threads.list({ projectId, originPluginId: bb.pluginId, limit: 200, offset, includeHidden: true });
+        if (!list.length) return null;
+        const meta = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: list.map((t) => t.id) });
+        const hit = meta.threads.find((t) => (t.metadata as { team?: { invocation?: unknown } }).team?.invocation === invocationId);
+        if (hit) return hit.threadId;
+        if (list.length < 200) return null;
+      }
     },
     async upload(projectId, bytes, name, mime) {
       return (await bb.sdk.projects.attachments.upload({ projectId, clientFile: bytes, filename: name, mimeType: mime })) as unknown as Record<string, unknown>;
@@ -288,6 +340,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     room: () => client,
     threads,
     me: () => snap.me,
+    seat,
     directory: dir,
     channelName: (id) => channelById(id)?.name ?? id,
     agent: agentById,
@@ -299,12 +352,10 @@ export default function teamPlugin(bb: BbPluginApi) {
     changed,
   });
 
-  bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
-    await runs.finished(thread.id, lastAssistantText ?? null, null);
-  });
-  bb.events.on("thread.failed", async ({ thread, error }) => {
-    await runs.finished(thread.id, null, error ?? "тред bb упал");
-  });
+  // Any of these may settle a call; each call is settled only by its own turn (see Runs.check).
+  bb.events.on("thread.idle", ({ thread }) => runs.check(thread.id));
+  bb.events.on("thread.failed", ({ thread }) => runs.check(thread.id));
+  bb.events.on("interaction.pending", ({ thread }) => runs.check(thread.id));
 
   // ---------------------------------------------------------------- sync
 
@@ -427,6 +478,26 @@ export default function teamPlugin(bb: BbPluginApi) {
     return meta.threads.some((t) => !!(t.metadata as { team?: unknown }).team);
   }
 
+  /** Workspace paths of team threads (they do not move; cached per thread). */
+  const workspaceOf = new Map<string, string | null>();
+  async function insideTeamWorkspace(cwd: string): Promise<boolean> {
+    const threadsOfTeam = (db.prepare(`SELECT DISTINCT thread_id FROM conversations`).all() as { thread_id: string }[]).map((r) => r.thread_id);
+    for (const id of threadsOfTeam) {
+      if (!workspaceOf.has(id)) {
+        try {
+          const t = await bb.sdk.threads.get({ threadId: id });
+          const env = t.environmentId ? await bb.sdk.environments.get({ environmentId: t.environmentId }) : null;
+          workspaceOf.set(id, env?.path ?? null);
+        } catch {
+          workspaceOf.set(id, null);
+        }
+      }
+      const ws = workspaceOf.get(id);
+      if (ws && (cwd === ws || cwd.startsWith(ws.endsWith("/") ? ws : `${ws}/`))) return true;
+    }
+    return false;
+  }
+
   // ---------------------------------------------------------------- connection
 
   async function connect() {
@@ -501,7 +572,7 @@ export default function teamPlugin(bb: BbPluginApi) {
       // catch up and pick up queued calls over REST.
       const tick = async () => {
         if (!client) return;
-        await runs.sweep();
+        await runs.recover();
         if (conn?.status.state === "online") return;
         const { events } = await client.events(cursor, 500);
         for (const e of events) await applyEvent(e);
@@ -732,6 +803,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         return r;
       },
       insideTeamThread,
+      insideTeamWorkspace,
       reconnect: connect,
     }),
   );

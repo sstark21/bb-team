@@ -23,6 +23,8 @@ export type CliDeps = {
   post: (channel: string, text: string, root: number | null) => Promise<PostResult>;
   /** True when the thread (or one of its ancestors) was started by the team plugin. */
   insideTeamThread: (threadId: string) => Promise<boolean>;
+  /** True when the directory is (inside) the workspace of a thread started by the team plugin. */
+  insideTeamWorkspace: (cwd: string) => Promise<boolean>;
   reconnect: () => Promise<void>;
 };
 
@@ -65,10 +67,11 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
         },
         positionals: [{ name: "text", description: "Message text", required: true, variadic: true }],
         run: async ({ options, positionals }, ctx) => {
-          if (ctx.threadId && (await d.insideTeamThread(ctx.threadId)))
+          // BB_THREAD_ID can be unset by the caller; the working directory of a team thread is checked too.
+          if ((ctx.threadId && (await d.insideTeamThread(ctx.threadId))) || (ctx.cwd && (await d.insideTeamWorkspace(ctx.cwd))))
             throw new PluginCliError("bb team post is disabled in threads started by the team chat", {
               code: "forbidden",
-              hint: "Your final answer goes to the channel thread automatically; use the team_post tool for a short note.",
+              hint: "Your final answer goes to the channel thread automatically; use the team_post tool for a short note. People post from the «Команда» page.",
             });
           const text = positionals.text.join(" ").trim();
           if (!text) throw new PluginCliError('usage: bb team post "<text>"');

@@ -5,8 +5,13 @@
 //
 // - waiting:  claimed from the room, queued behind its conversation
 // - starting: a bb thread is being spawned, or the prompt is being sent
-// - running:  the bb thread works; its idle/failed event settles the call
+// - running:  the call's own turn is queued or working in the bb thread
 // - replying: the outcome is stored and is being posted to the channel
+//
+// A call is settled only by ITS OWN turn: the plugin finds the turn whose
+// request carries the call's id in the thread's event log and takes the
+// answer from that turn. An idle thread, another call's turn or the owner
+// typing into the agent's thread never settles a call.
 //
 // One conversation (channel, thread root, agent, mode) has at most one call in
 // starting/running at a time, and calls of one conversation start in order.
@@ -23,7 +28,7 @@ export type Db = {
 export const RUNS_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS conversations (key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mode TEXT NOT NULL, channel_id TEXT NOT NULL, root_id INTEGER NOT NULL, agent_id TEXT NOT NULL, seen_up_to INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS conversations_thread ON conversations (thread_id)`,
-  `CREATE TABLE IF NOT EXISTS runs (invocation_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, outcome TEXT, reply TEXT, posted_id INTEGER, attempts INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS runs (invocation_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, outcome TEXT, reply TEXT, posted_id INTEGER, attempts INTEGER NOT NULL DEFAULT 0, after_seq INTEGER NOT NULL DEFAULT 0, replying_at INTEGER, needs_owner INTEGER NOT NULL DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS runs_conv ON runs (conv_key, status)`,
 ];
 
@@ -40,21 +45,38 @@ export type RunRow = {
   reply: string | null;
   posted_id: number | null;
   attempts: number;
+  /** Thread event sequence before this call's prompt was sent; its turn is searched after it. */
+  after_seq: number;
+  replying_at: number | null;
+  /** The thread waits for the owner's approval; the room shows it. */
+  needs_owner: number;
 };
 export type ConvRow = { key: string; thread_id: string; mode: RunMode; channel_id: string; root_id: number; agent_id: string; seen_up_to: number; created_at: number; updated_at: number };
+
+/** Where a call's own turn stands in its bb thread. */
+export type TurnState =
+  | { state: "absent" } // no request with this call's id yet
+  | { state: "requested" } // requested, waiting to start (queued behind another turn)
+  | { state: "running" } // the turn accepted the request and works
+  | { state: "done"; text: string | null }
+  | { state: "failed"; error: string };
 
 /** What the lifecycle needs from bb; server.ts implements it with bb.sdk, tests with a fake. */
 export type ThreadsPort = {
   spawn(args: { projectId: string; exec: ReturnType<typeof execution>; input: unknown[]; title: string; metadata: Record<string, unknown> }): Promise<string>;
+  /** Queue a turn; never steer a turn that is already running. */
   send(threadId: string, input: unknown[]): Promise<void>;
   /** The thread exists and is not archived. */
   alive(threadId: string): Promise<boolean>;
   status(threadId: string): Promise<string | null>;
-  output(threadId: string): Promise<string | null>;
+  /** Latest event sequence of the thread (0 for a new one). */
+  lastSeq(threadId: string): Promise<number>;
+  /** This call's turn, found by the call id in the request, after `afterSeq`. */
+  turn(threadId: string, invocationId: string, afterSeq: number): Promise<TurnState>;
+  /** Approvals or questions waiting for the owner in this thread. */
+  pendingInteractions(threadId: string): Promise<number>;
   /** A team thread of this project spawned for this invocation (after a crash mid-spawn). */
   findSpawned(projectId: string, invocationId: string): Promise<string | null>;
-  /** The thread's recent history contains this invocation's prompt. */
-  received(threadId: string, invocationId: string): Promise<boolean>;
   upload(projectId: string, bytes: Uint8Array, name: string, mime: string): Promise<Record<string, unknown>>;
   projectHost(projectId: string): Promise<{ exists: boolean; hostId: string | null }>;
 };
@@ -66,6 +88,8 @@ export type RunsDeps = {
   room: () => RoomPort | null;
   threads: ThreadsPort;
   me: () => Member | null;
+  /** This bb install; the room remembers which seat took a call. */
+  seat: string;
   directory: () => Directory;
   channelName: (channelId: string) => string;
   agent: (agentId: string) => Agent | null;
@@ -83,12 +107,16 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 /** A reply that could not be delivered for this long is dropped (the call is closed as failed). */
 const GIVE_UP_MS = 24 * 3600_000;
-/** Server says a call is taken but this bb no longer works on it for this long: close it. */
+/** Server says this seat took a call but nothing here works on it for this long: close it. */
 const ORPHAN_MS = 120_000;
+/** The thread is idle and the call's request never showed up in it (the queued message was removed). */
+const LOST_PROMPT_MS = 10 * 60_000;
 
 export class Runs {
   private chains = new Map<string, Promise<void>>();
   private claiming = new Set<string>();
+  private checking = new Set<string>();
+  private recovered = false;
   private readonly now: () => number;
 
   constructor(private readonly d: RunsDeps) {
@@ -114,9 +142,11 @@ export class Runs {
   recent(limit = 10): RunRow[] {
     return this.d.db.prepare(`SELECT * FROM runs ORDER BY created_at DESC LIMIT ?`).all(limit) as RunRow[];
   }
-  private set(id: string, patch: Partial<RunRow>) {
+  private set(id: string, patch: Partial<RunRow>, onlyIf?: RunStatus) {
     const keys = Object.keys(patch);
-    this.d.db.prepare(`UPDATE runs SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE invocation_id = ?`).run(...keys.map((k) => (patch as Record<string, unknown>)[k]), this.now(), id);
+    const sql = `UPDATE runs SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE invocation_id = ?${onlyIf ? " AND status = ?" : ""}`;
+    const args = [...keys.map((k) => (patch as Record<string, unknown>)[k]), this.now(), id, ...(onlyIf ? [onlyIf] : [])];
+    return (this.d.db.prepare(sql).run(...args) as { changes?: number }).changes ?? 0;
   }
 
   // ------------------------------------------------------------ intake
@@ -125,17 +155,19 @@ export class Runs {
   async take(inv: Invocation): Promise<void> {
     const me = this.d.me();
     const room = this.d.room();
-    if (!me || !room || inv.owner_id !== me.id || inv.status !== "queued") return;
+    if (!me || !room || inv.owner_id !== me.id) return;
+    // a delivered call claimed by this seat whose claim response was lost is taken again
+    if (inv.status !== "queued" && !(inv.status === "delivered" && inv.claimed_by === this.d.seat)) return;
     if (this.run(inv.id) || this.claiming.has(inv.id)) return;
     this.claiming.add(inv.id);
     let claimed: Invocation;
     try {
-      const r = await room.claim(inv.id);
+      const r = await room.claim(inv.id, this.d.seat);
       if (!r.claimed) return; // another seat of this owner took it, or it is no longer queued
       claimed = r.invocation;
     } catch (e) {
-      // Not claimed: the call stays queued on the server and comes back with the next
-      // `invocations` message or poll. Nothing is recorded, nothing is posted.
+      // Not claimed (or the answer was lost): the call is retried from the next
+      // `invocations` message or poll; the same seat may claim it again.
       this.d.log("claim", `${inv.id} not claimed (${errText(e)}); will retry`);
       return;
     } finally {
@@ -166,16 +198,20 @@ export class Runs {
     const next = this.d.db.prepare(`SELECT * FROM runs WHERE conv_key = ? AND status = 'waiting' ORDER BY created_at LIMIT 1`).get(key) as RunRow | undefined;
     if (!next) return;
     const inv = JSON.parse(next.payload) as Invocation;
+    let threadId: string | null = null;
     try {
-      await this.dispatch(inv, key);
+      threadId = await this.dispatch(inv, key);
     } catch (e) {
       this.d.log("error", `dispatch ${inv.id}: ${errText(e)}`);
       await this.settle(inv, "failed", errText(e));
       await this.startNext(key);
+      return;
     }
+    // the turn may already have finished (or its idle event come) before the call was marked running
+    await this.check(threadId);
   }
 
-  private async dispatch(inv: Invocation, key: string) {
+  private async dispatch(inv: Invocation, key: string): Promise<string> {
     const room = this.d.room();
     if (!room) throw new Error("нет подключения к комнате");
     const agent = this.d.agent(inv.agent_id);
@@ -219,12 +255,14 @@ export class Runs {
     const seen = Math.max(...messages.map((m) => m.id));
 
     if (threadId) {
-      // thread_id is recorded before sending, so recovery can look for the prompt there
-      this.set(inv.id, { status: "starting", thread_id: threadId });
+      // The marker and the thread are stored before sending: recovery searches the
+      // thread for this call's request after this point instead of guessing.
+      const afterSeq = await this.d.threads.lastSeq(threadId);
+      this.set(inv.id, { status: "starting", thread_id: threadId, after_seq: afterSeq });
       await this.d.threads.send(threadId, input);
       this.d.db.prepare(`UPDATE conversations SET seen_up_to = ?, updated_at = ? WHERE key = ?`).run(seen, this.now(), key);
     } else {
-      this.set(inv.id, { status: "starting", thread_id: null });
+      this.set(inv.id, { status: "starting", thread_id: null, after_seq: 0 });
       const project = await this.d.threads.projectHost(cfg.project_id);
       if (!project.exists) throw new Error(`проект ${cfg.project_id} не найден в bb хозяина`);
       const p = cfg.preset ? await this.d.preset(cfg.preset) : null;
@@ -246,14 +284,20 @@ export class Runs {
       this.recordConversation(key, threadId, mode, inv, seen);
     }
     this.set(inv.id, { status: "running", thread_id: threadId });
-    try {
-      const { invocation } = await room.setStatus(inv.id, "running");
-      this.d.sawInvocation?.(invocation);
-    } catch (e) {
-      this.d.log("warn", `status running for ${inv.id}: ${errText(e)}`); // cosmetic; the outcome is what matters
-    }
+    await this.report(inv.id, "running");
     this.d.log("run", `${inv.id} @${agent.handle} ${mode} → ${threadId}`);
     this.d.changed?.();
+    return threadId;
+  }
+
+  /** Progress statuses are cosmetic; the room ignores them once a call is done. */
+  private async report(id: string, status: "running" | "needs_owner") {
+    try {
+      const { invocation } = await this.d.room()!.setStatus(id, status);
+      this.d.sawInvocation?.(invocation);
+    } catch (e) {
+      this.d.log("warn", `status ${status} for ${id}: ${errText(e)}`);
+    }
   }
 
   private recordConversation(key: string, threadId: string, mode: RunMode, inv: Invocation, seen: number) {
@@ -268,13 +312,51 @@ export class Runs {
 
   // ------------------------------------------------------------ outcomes
 
-  /** The bb thread finished a turn (idle) or failed. */
-  async finished(threadId: string, text: string | null, failed: string | null): Promise<void> {
-    const run = this.activeOn(threadId);
-    if (!run) return;
-    const inv = JSON.parse(run.payload) as Invocation;
-    await this.settle(inv, failed ? "failed" : "done", failed ?? text ?? "");
-    await this.kick(run.conv_key);
+  /**
+   * Something happened in a bb thread (idle, failed, an approval request, a
+   * periodic look): settle the calls whose own turn finished there, and keep the
+   * room informed when one waits for the owner.
+   */
+  async check(threadId: string): Promise<void> {
+    if (this.checking.has(threadId)) return; // one look at a time per thread
+    this.checking.add(threadId);
+    try {
+      const running = this.d.db.prepare(`SELECT * FROM runs WHERE thread_id = ? AND status = 'running' ORDER BY created_at`).all(threadId) as RunRow[];
+      for (const r of running) {
+        const inv = JSON.parse(r.payload) as Invocation;
+        const turn = await this.d.threads.turn(threadId, inv.id, r.after_seq);
+        if (turn.state === "done" || turn.state === "failed") {
+          await this.settle(inv, turn.state, turn.state === "done" ? (turn.text ?? "") : turn.error);
+          await this.kick(r.conv_key);
+          continue;
+        }
+        const status = await this.d.threads.status(threadId);
+        if (status === null) {
+          await this.settle(inv, "failed", "тред bb удалён");
+          await this.kick(r.conv_key);
+          continue;
+        }
+        if (turn.state === "running" && status === "error") {
+          await this.settle(inv, "failed", "тред bb завершился с ошибкой");
+          await this.kick(r.conv_key);
+          continue;
+        }
+        if (turn.state === "absent" && status === "idle" && this.now() - r.updated_at > LOST_PROMPT_MS) {
+          await this.settle(inv, "failed", "запрос не дошёл до треда bb (сообщение в очереди удалили?)");
+          await this.kick(r.conv_key);
+          continue;
+        }
+        if (turn.state === "running") {
+          const waiting = (await this.d.threads.pendingInteractions(threadId)) > 0;
+          if (waiting !== !!r.needs_owner) {
+            this.set(inv.id, { needs_owner: waiting ? 1 : 0 }, "running");
+            await this.report(inv.id, waiting ? "needs_owner" : "running");
+          }
+        }
+      }
+    } finally {
+      this.checking.delete(threadId);
+    }
   }
 
   /**
@@ -286,10 +368,11 @@ export class Runs {
     const t = this.now();
     this.d.db
       .prepare(
-        `INSERT INTO runs (invocation_id, conv_key, thread_id, status, payload, created_at, updated_at, outcome, reply) VALUES (?, ?, NULL, 'replying', ?, ?, ?, ?, ?)
-         ON CONFLICT(invocation_id) DO UPDATE SET status = 'replying', outcome = excluded.outcome, reply = excluded.reply, updated_at = excluded.updated_at`,
+        `INSERT INTO runs (invocation_id, conv_key, thread_id, status, payload, created_at, updated_at, outcome, reply, replying_at) VALUES (?, ?, NULL, 'replying', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(invocation_id) DO UPDATE SET status = 'replying', outcome = excluded.outcome, reply = excluded.reply, updated_at = excluded.updated_at, replying_at = excluded.replying_at
+         WHERE runs.status NOT IN ('replying', 'done', 'failed')`,
       )
-      .run(inv.id, conversationKey(inv, runMode(inv)), JSON.stringify(inv), t, t, outcome, reply);
+      .run(inv.id, conversationKey(inv, runMode(inv)), JSON.stringify(inv), t, t, outcome, reply, t);
     await this.deliver(inv.id);
   }
 
@@ -301,14 +384,16 @@ export class Runs {
     const inv = JSON.parse(r.payload) as Invocation;
     const agent = this.d.agent(inv.agent_id);
     this.set(inv.id, { attempts: r.attempts + 1 });
+    let posted = r.posted_id;
     try {
-      if (!r.posted_id) {
+      if (!posted) {
         if (!agent) throw new RoomHttpError(404, "agent is gone");
         const text = r.outcome === "failed" ? `⚠️ Не получилось: ${r.reply}` : (r.reply ?? "");
-        const posted = await room.post({ channel: inv.channel_id, root_id: inv.root_id, as_agent: agent.handle, invocation_id: inv.id, final: true, text });
-        this.set(inv.id, { posted_id: posted.message.id });
-        this.d.saw?.(posted.message);
-        this.d.db.prepare(`UPDATE conversations SET seen_up_to = MAX(seen_up_to, ?) WHERE key = ?`).run(posted.message.id, r.conv_key);
+        const res = await room.post({ channel: inv.channel_id, root_id: inv.root_id, as_agent: agent.handle, invocation_id: inv.id, final: true, text });
+        posted = res.message.id;
+        this.set(inv.id, { posted_id: posted });
+        this.d.saw?.(res.message);
+        this.d.db.prepare(`UPDATE conversations SET seen_up_to = MAX(seen_up_to, ?) WHERE key = ?`).run(posted, r.conv_key);
       }
       const { invocation } = await room.setStatus(inv.id, r.outcome, r.outcome === "failed" ? r.reply : null);
       this.d.sawInvocation?.(invocation);
@@ -318,14 +403,17 @@ export class Runs {
       return true;
     } catch (e) {
       const permanent = e instanceof RoomHttpError && e.permanent;
-      if (permanent || this.now() - r.created_at > GIVE_UP_MS) {
+      if (permanent || this.now() - (r.replying_at ?? r.updated_at) > GIVE_UP_MS) {
         // The room refused for good (agent removed, call gone) or it has been a day: stop retrying.
-        this.set(inv.id, { status: "failed" });
+        // If the answer is already in the channel, the call keeps its real outcome locally.
+        this.set(inv.id, { status: posted ? r.outcome : "failed" });
         this.d.log("error", `deliver ${inv.id} gave up: ${errText(e)}`);
-        try {
-          await room.setStatus(inv.id, "failed", `ответ не доставлен: ${errText(e)}`);
-        } catch {
-          // best effort
+        if (!posted) {
+          try {
+            await room.setStatus(inv.id, "failed", `ответ не доставлен: ${errText(e)}`);
+          } catch {
+            // best effort
+          }
         }
         this.d.changed?.();
         return false;
@@ -342,66 +430,49 @@ export class Runs {
   // ------------------------------------------------------------ recovery
 
   /**
-   * After a restart or reconnect: finish what was interrupted.
-   * - starting without a thread: find the thread spawned for it, else start again
-   * - starting with a thread: if the prompt reached it, it is running, else send again
-   * - running whose thread is already idle or failed: settle from its output
-   * - waiting: start the next of every conversation
-   * - replying: deliver
-   * - calls the room shows as taken by this owner that are not active here: close them
+   * After a restart (once per process) and after every reconnect.
+   *
+   * Once per process, before anything new starts: calls left in `starting` by a
+   * crash. Without a thread: find the thread spawned for it, else start again.
+   * With a thread: if its request is in the thread it is running, else send again.
+   *
+   * Every time: look at running calls, start waiting ones, deliver stored
+   * answers, close calls the room says this seat took but this bb lost.
    */
   async recover(): Promise<void> {
-    for (const r of this.d.db.prepare(`SELECT * FROM runs WHERE status = 'starting'`).all() as RunRow[]) {
-      const inv = JSON.parse(r.payload) as Invocation;
-      try {
-        let threadId = r.thread_id;
-        if (!threadId) {
-          const cfg = this.d.localAgent(this.d.agent(inv.agent_id)?.handle ?? "");
-          threadId = cfg ? await this.d.threads.findSpawned(cfg.project_id, inv.id) : null;
-          if (threadId) this.recordConversation(r.conv_key, threadId, runMode(inv), inv, inv.message_id);
-        } else if (!(await this.d.threads.received(threadId, inv.id))) threadId = null;
-        if (threadId) {
-          this.set(inv.id, { status: "running", thread_id: threadId });
-          this.d.log("recover", `${inv.id} was already started in ${threadId}`);
-        } else {
-          this.set(inv.id, { status: "waiting", thread_id: null });
-          this.d.log("recover", `${inv.id} did not start; queued again`);
+    if (!this.recovered) {
+      this.recovered = true;
+      for (const r of this.d.db.prepare(`SELECT * FROM runs WHERE status = 'starting'`).all() as RunRow[]) {
+        if (this.chains.has(r.conv_key)) continue; // something in this process already works on it
+        const inv = JSON.parse(r.payload) as Invocation;
+        try {
+          let threadId = r.thread_id;
+          if (!threadId) {
+            const cfg = this.d.localAgent(this.d.agent(inv.agent_id)?.handle ?? "");
+            threadId = cfg ? await this.d.threads.findSpawned(cfg.project_id, inv.id) : null;
+            if (threadId) this.recordConversation(r.conv_key, threadId, runMode(inv), inv, inv.message_id);
+          } else if ((await this.d.threads.turn(threadId, inv.id, r.after_seq)).state === "absent") threadId = null;
+          if (threadId) {
+            if (this.set(inv.id, { status: "running", thread_id: threadId }, "starting")) this.d.log("recover", `${inv.id} was already started in ${threadId}`);
+          } else if (this.set(inv.id, { status: "waiting" }, "starting")) this.d.log("recover", `${inv.id} did not start; queued again`);
+        } catch (e) {
+          this.d.log("error", `recover ${inv.id}: ${errText(e)}`);
         }
-      } catch (e) {
-        this.d.log("error", `recover ${inv.id}: ${errText(e)}`);
       }
     }
-    for (const r of this.d.db.prepare(`SELECT * FROM runs WHERE status = 'running'`).all() as RunRow[]) {
-      if (!r.thread_id) continue;
-      try {
-        const st = await this.d.threads.status(r.thread_id);
-        if (st === "idle") await this.finished(r.thread_id, await this.d.threads.output(r.thread_id), null);
-        else if (st === "error") await this.finished(r.thread_id, null, "тред bb завершился с ошибкой");
-        else if (st === null) await this.finished(r.thread_id, null, "тред bb удалён");
-      } catch (e) {
-        this.d.log("error", `recover ${r.invocation_id}: ${errText(e)}`);
-      }
-    }
+    await this.sweep();
     for (const r of this.d.db.prepare(`SELECT DISTINCT conv_key FROM runs WHERE status = 'waiting'`).all() as { conv_key: string }[]) await this.kick(r.conv_key);
-    await this.deliverPending();
     await this.closeOrphans();
   }
 
-  /**
-   * Once a minute: a running call whose thread has been idle (or failed) for a
-   * while missed its event; settle it from the thread's output.
-   */
+  /** Once a minute and on recovery: look at every running call, deliver stored answers. */
   async sweep(): Promise<void> {
-    const stale = this.d.db.prepare(`SELECT * FROM runs WHERE status = 'running' AND updated_at < ?`).all(this.now() - 60_000) as RunRow[];
-    for (const r of stale) {
-      if (!r.thread_id) continue;
+    const threads = this.d.db.prepare(`SELECT DISTINCT thread_id FROM runs WHERE status = 'running' AND thread_id IS NOT NULL`).all() as { thread_id: string }[];
+    for (const t of threads) {
       try {
-        const st = await this.d.threads.status(r.thread_id);
-        if (st === "idle") await this.finished(r.thread_id, await this.d.threads.output(r.thread_id), null);
-        else if (st === "error") await this.finished(r.thread_id, null, "тред bb завершился с ошибкой");
-        else if (st === null) await this.finished(r.thread_id, null, "тред bb удалён");
+        await this.check(t.thread_id);
       } catch (e) {
-        this.d.log("error", `sweep ${r.invocation_id}: ${errText(e)}`);
+        this.d.log("error", `check ${t.thread_id}: ${errText(e)}`);
       }
     }
     await this.deliverPending();
@@ -419,9 +490,16 @@ export class Runs {
       return;
     }
     for (const inv of list) {
-      if (inv.owner_id !== me.id || (inv.status !== "delivered" && inv.status !== "running")) continue;
-      if (this.now() - inv.updated_at < ORPHAN_MS) continue;
+      // only calls THIS seat took: another bb of the same owner may be working on its own
+      if (inv.owner_id !== me.id || inv.claimed_by !== this.d.seat) continue;
+      if (inv.status !== "delivered" && inv.status !== "running" && inv.status !== "needs_owner") continue;
       const local = this.run(inv.id);
+      if (!local && inv.status === "delivered") {
+        // claimed by this seat, the answer to the claim was lost: take it now
+        await this.take(inv);
+        continue;
+      }
+      if (this.now() - inv.updated_at < ORPHAN_MS) continue;
       if (local && ["waiting", "starting", "running", "replying"].includes(local.status)) continue;
       if (local && (local.status === "done" || local.status === "failed") && local.posted_id) {
         // answered here, only the status update was lost

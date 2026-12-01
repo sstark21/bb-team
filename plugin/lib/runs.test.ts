@@ -1,6 +1,7 @@
-// The @agent call lifecycle against a real room server and a fake bb:
-// duplicate threads, stuck calls, double answers, endless retries, lost calls,
-// crashes mid-spawn and mid-send.
+// The @agent call lifecycle against a real room server and a fake bb whose
+// threads have turns: duplicate threads, a call settled by someone else's
+// turn, stuck calls, double answers, endless retries, lost calls, crashes
+// mid-spawn and mid-send, a turn waiting for the owner, two seats of one owner.
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,35 +11,58 @@ import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
 import type { LocalAgentConfig } from "./agent";
 import { RoomClient, type Invocation, type Member, type RoomPort } from "./client";
-import { Runs, type Db, type ThreadsPort } from "./runs";
+import { Runs, type Db, type ThreadsPort, type TurnState } from "./runs";
 
-type FakeThread = { id: string; project: string; status: "active" | "idle" | "error"; inputs: unknown[][]; meta: Record<string, unknown>; output: string | null };
+type Turn = { seq: number; inv: string | null; state: "queued" | "running" | "done" | "failed"; text: string | null };
+type FakeThread = { id: string; project: string; status: "active" | "idle" | "error"; turns: Turn[]; seq: number; meta: Record<string, unknown>; pending: number };
+const invOf = (input: unknown) => JSON.stringify(input).match(/inv_[0-9a-f]+/)?.[0] ?? null;
 
+/** A bb whose threads run turns one at a time, like the real one with queue-if-active. */
 class FakeBb implements ThreadsPort {
   threads = new Map<string, FakeThread>();
   spawns = 0;
   sends = 0;
-  /** Simulates a crash: the call starts but never returns. `after` decides whether the thread already exists. */
+  /** Simulates a crash: the call starts but never returns. `after`: the request already reached bb. */
   hangSpawn: null | "before" | "after" = null;
   hangSend: null | "before" | "after" = null;
   spawnDelay = 0;
+  sendDelay = 0;
   private n = 0;
+  private addTurn(t: FakeThread, inv: string | null) {
+    const running = t.turns.some((x) => x.state === "running");
+    t.turns.push({ seq: ++t.seq, inv, state: running ? "queued" : "running", text: null });
+    t.status = "active";
+  }
   async spawn({ projectId, input, metadata }: Parameters<ThreadsPort["spawn"]>[0]) {
     if (this.hangSpawn === "before") return new Promise<string>(() => {});
     await Bun.sleep(this.spawnDelay);
     const id = `thr_${++this.n}`;
-    this.threads.set(id, { id, project: projectId, status: "active", inputs: [input], meta: metadata, output: null });
+    const t: FakeThread = { id, project: projectId, status: "active", turns: [], seq: 0, meta: metadata, pending: 0 };
+    this.threads.set(id, t);
+    this.addTurn(t, invOf(input));
     this.spawns++;
     if (this.hangSpawn === "after") return new Promise<string>(() => {});
     return id;
   }
   async send(threadId: string, input: unknown[]) {
     if (this.hangSend === "before") return new Promise<void>(() => {});
-    const t = this.threads.get(threadId)!;
-    t.inputs.push(input);
-    t.status = "active";
+    await Bun.sleep(this.sendDelay);
+    this.addTurn(this.threads.get(threadId)!, invOf(input));
     this.sends++;
     if (this.hangSend === "after") return new Promise<void>(() => {});
+  }
+  /** The owner types into the agent's thread. */
+  ownerTurn(threadId: string) {
+    this.addTurn(this.threads.get(threadId)!, null);
+  }
+  /** The running turn ends with this text; the next queued turn starts. */
+  finish(threadId: string, text: string, state: "done" | "failed" = "done") {
+    const t = this.threads.get(threadId)!;
+    const cur = t.turns.find((x) => x.state === "running")!;
+    Object.assign(cur, { state, text });
+    const next = t.turns.find((x) => x.state === "queued");
+    if (next) next.state = "running";
+    t.status = next ? "active" : "idle";
   }
   async alive(id: string) {
     return this.threads.has(id);
@@ -46,27 +70,28 @@ class FakeBb implements ThreadsPort {
   async status(id: string) {
     return this.threads.get(id)?.status ?? null;
   }
-  async output(id: string) {
-    return this.threads.get(id)?.output ?? null;
+  async lastSeq(id: string) {
+    return this.threads.get(id)?.seq ?? 0;
+  }
+  async turn(id: string, inv: string, afterSeq: number): Promise<TurnState> {
+    const t = this.threads.get(id)?.turns.find((x) => x.inv === inv && x.seq > afterSeq);
+    if (!t) return { state: "absent" };
+    if (t.state === "queued") return { state: "requested" };
+    if (t.state === "running") return { state: "running" };
+    return t.state === "done" ? { state: "done", text: t.text } : { state: "failed", error: "ход упал" };
+  }
+  async pendingInteractions(id: string) {
+    return this.threads.get(id)?.pending ?? 0;
   }
   async findSpawned(projectId: string, invocationId: string) {
     for (const t of this.threads.values()) if (t.project === projectId && (t.meta.team as { invocation?: string }).invocation === invocationId) return t.id;
     return null;
-  }
-  async received(threadId: string, invocationId: string) {
-    return JSON.stringify(this.threads.get(threadId)?.inputs ?? []).includes(invocationId);
   }
   async upload(_p: string, _b: Uint8Array, name: string, mime: string) {
     return { type: "localFile", name, path: `attachments/${name}`, mimeType: mime };
   }
   async projectHost() {
     return { exists: true, hostId: "host_1" };
-  }
-  /** The thread finished its turn with this answer. */
-  finish(id: string, text: string) {
-    const t = this.threads.get(id)!;
-    t.status = "idle";
-    t.output = text;
   }
 }
 
@@ -89,6 +114,7 @@ beforeEach(() => {
   kot = room.addMember("kot");
   vasya = room.addMember("vasya");
   room.addAgent(kot.member, "kot-dev");
+  room.updateAgent(kot.member, "kot-dev", { policy: "all" }); // opened to the team on purpose
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   kotClient = new RoomClient(srv.url, kot.token);
   vasyaClient = new RoomClient(srv.url, vasya.token);
@@ -103,12 +129,13 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function makeRuns(opts: { roomPort?: RoomPort; now?: () => number } = {}) {
+function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string } = {}) {
   return new Runs({
     db: db as unknown as Db,
     room: () => opts.roomPort ?? kotClient,
     threads: bbFake,
     me: () => kot.member,
+    seat: opts.seat ?? "seat_mac_1",
     directory: () => ({ members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: true })), agents: room.agents() }),
     channelName: () => "general",
     agent: (id) => room.agent(id),
@@ -128,10 +155,69 @@ const until = async (cond: () => boolean, ms = 3000) => {
     await Bun.sleep(10);
   }
 };
+/** The running turn of the thread ends with `text`, and bb says the thread went idle. */
 const answer = async (runs: Runs, threadId: string, text: string) => {
   bbFake.finish(threadId, text);
-  await runs.finished(threadId, text, null);
+  await runs.check(threadId);
 };
+const port = (over: Partial<RoomPort>): RoomPort => ({
+  claim: (id, seat) => kotClient.claim(id, seat),
+  setStatus: (id, s, e) => kotClient.setStatus(id, s, e),
+  thread: (r) => kotClient.thread(r),
+  download: (f) => kotClient.download(f),
+  invocations: () => kotClient.invocations(),
+  post: (i) => kotClient.post(i),
+  ...over,
+});
+
+describe("a call is settled only by its own turn", () => {
+  test("a second idle for the thread does not settle the next call with the previous text", async () => {
+    const runs = makeRuns();
+    const a = await call("@kot-dev раз");
+    await runs.take(a);
+    const b = await call("@kot-dev два", a.root_id);
+    await runs.take(b);
+    const t = runs.run(a.id)!.thread_id!;
+    await answer(runs, t, "ответ раз");
+    // a duplicate idle event, or sweep/recover reading the same thread again
+    await runs.check(t);
+    await runs.check(t);
+    expect(runs.run(b.id)!.status).toBe("running");
+    expect(finals(a.root_id).map((m) => m.text)).toEqual(["ответ раз"]);
+    await answer(runs, t, "ответ два");
+    expect(finals(a.root_id).map((m) => m.text)).toEqual(["ответ раз", "ответ два"]);
+  });
+
+  test("the owner typing into the agent's thread never reaches the channel", async () => {
+    const runs = makeRuns();
+    const a = await call("@kot-dev раз");
+    await runs.take(a);
+    const t = runs.run(a.id)!.thread_id!;
+    await answer(runs, t, "ответ раз");
+    // the owner starts a private turn, a colleague calls again meanwhile
+    bbFake.ownerTurn(t);
+    const b = await call("@kot-dev два", a.root_id);
+    await runs.take(b);
+    expect(runs.run(b.id)!.status).toBe("running"); // queued behind the owner's turn in bb
+    await answer(runs, t, "личный ответ хозяину: пароль от базы лежит в ~/secret.txt");
+    expect(runs.run(b.id)!.status).toBe("running");
+    expect(finals(a.root_id).map((m) => m.text)).toEqual(["ответ раз"]);
+    await answer(runs, t, "ответ два");
+    expect(finals(a.root_id).map((m) => m.text)).toEqual(["ответ раз", "ответ два"]);
+    expect(status(b.id)).toBe("done");
+  });
+
+  test("a failed turn fails only its own call", async () => {
+    const runs = makeRuns();
+    const a = await call("@kot-dev раз");
+    await runs.take(a);
+    const t = runs.run(a.id)!.thread_id!;
+    bbFake.finish(t, "", "failed");
+    await runs.check(t);
+    expect(status(a.id)).toBe("failed");
+    expect(finals(a.root_id)[0]!.text).toContain("Не получилось");
+  });
+});
 
 describe("one conversation, one bb thread", () => {
   test("a second @ in the thread while the first thread is being created waits and continues the same thread", async () => {
@@ -144,34 +230,24 @@ describe("one conversation, one bb thread", () => {
     expect(runs.run(b.id)!.status).toBe("waiting");
     const [thread] = [...bbFake.threads.keys()];
     await answer(runs, thread!, "ответ раз");
-    // the second call goes into the same thread
     expect(bbFake.spawns).toBe(1);
     expect(bbFake.sends).toBe(1);
-    expect(runs.run(b.id)!.status).toBe("running");
     expect(runs.run(b.id)!.thread_id).toBe(thread!);
     await answer(runs, thread!, "ответ два");
     expect(finals(a.root_id).map((m) => m.text)).toEqual(["ответ раз", "ответ два"]);
     expect([status(a.id), status(b.id)]).toEqual(["done", "done"]);
   });
-
-  test("an idle event for a thread with no running call changes nothing", async () => {
-    const runs = makeRuns();
-    await runs.finished("thr_unknown", "x", null);
-    expect(runs.recent()).toHaveLength(0);
-  });
 });
 
-describe("crashes and restarts", () => {
+describe("crashes, restarts, reconnects", () => {
   test("crash after the thread was spawned: recovery finds it instead of spawning a second one", async () => {
     bbFake.hangSpawn = "after";
     const first = makeRuns();
     const inv = await call("@kot-dev глянь");
     void first.take(inv);
     await until(() => bbFake.spawns === 1);
-    expect(first.run(inv.id)!.status).toBe("starting");
-    // restart
     bbFake.hangSpawn = null;
-    const runs = makeRuns();
+    const runs = makeRuns(); // restart
     await runs.recover();
     expect(bbFake.spawns).toBe(1);
     const r = runs.run(inv.id)!;
@@ -224,43 +300,86 @@ describe("crashes and restarts", () => {
     expect(finals(a.root_id).map((m) => m.text)).toEqual(["раз", "два", "три"]);
   });
 
-  test("a call the room shows as taken but this bb lost is closed with a note", async () => {
-    const inv = await call("@kot-dev глянь");
-    await kotClient.claim(inv.id); // claimed by a seat that then lost its data
+  test("a reconnect while a prompt is being sent does not send it twice", async () => {
+    const runs = makeRuns();
+    await runs.recover(); // the process started earlier
+    const a = await call("@kot-dev раз");
+    await runs.take(a);
+    const t = runs.run(a.id)!.thread_id!;
+    await answer(runs, t, "ответ раз");
+    bbFake.sendDelay = 150;
+    const b = await call("@kot-dev два", a.root_id);
+    const p = runs.take(b);
+    await until(() => runs.run(b.id)?.status === "starting");
+    await runs.recover(); // the socket reconnected in the middle of the send
+    await p;
+    expect(bbFake.threads.get(t)!.turns.filter((x) => x.inv === b.id)).toHaveLength(1);
+    expect(runs.run(b.id)!.status).toBe("running");
+  });
+
+  test("a call this seat took but lost is closed with a note; another seat's call is left alone", async () => {
+    const mine = await call("@kot-dev глянь");
+    await kotClient.claim(mine.id, "seat_mac_1");
+    await kotClient.setStatus(mine.id, "running");
+    const theirs = await call("@kot-dev и это", mine.root_id);
+    await kotClient.claim(theirs.id, "seat_mac_2"); // the owner's other Mac works on it
+    await kotClient.setStatus(theirs.id, "running");
     const runs = makeRuns({ now: () => Date.now() + 10 * 60_000 });
     await runs.recover();
-    expect(status(inv.id)).toBe("failed");
-    expect(finals(inv.root_id)[0]!.text).toContain("прервался");
+    expect(status(mine.id)).toBe("failed");
+    expect(finals(mine.root_id).map((m) => m.invocation_id)).toEqual([mine.id]);
+    expect(status(theirs.id)).toBe("running");
+  });
+
+  test("a lost answer to claim: the same seat takes the call again at once", async () => {
+    const inv = await call("@kot-dev глянь");
+    await kotClient.claim(inv.id, "seat_mac_1"); // the server took it, the response never arrived
+    expect(status(inv.id)).toBe("delivered");
+    const runs = makeRuns();
+    await runs.recover();
+    expect(runs.run(inv.id)!.status).toBe("running");
+    expect(bbFake.spawns).toBe(1);
   });
 
   test("a running call whose idle event was missed is settled by the sweep", async () => {
-    let shift = 0;
-    const runs = makeRuns({ now: () => Date.now() + shift });
+    const runs = makeRuns();
     const inv = await call("@kot-dev глянь");
     await runs.take(inv);
     bbFake.finish(runs.run(inv.id)!.thread_id!, "ответ без события");
-    shift = 2 * 60_000;
     await runs.sweep();
     expect(finals(inv.root_id).map((m) => m.text)).toEqual(["ответ без события"]);
+  });
+});
+
+describe("waiting for the owner", () => {
+  test("a turn waiting for the owner's approval shows in the room, and clears when approved", async () => {
+    const runs = makeRuns();
+    const inv = await call("@kot-dev поправь README");
+    await runs.take(inv);
+    const t = runs.run(inv.id)!.thread_id!;
+    bbFake.threads.get(t)!.pending = 1;
+    await runs.check(t);
+    expect(status(inv.id)).toBe("needs_owner");
+    bbFake.threads.get(t)!.pending = 0;
+    await runs.check(t);
+    expect(status(inv.id)).toBe("running");
+    await answer(runs, t, "поправил");
+    expect(status(inv.id)).toBe("done");
   });
 });
 
 describe("delivery", () => {
   test("a lost response to the final post does not double the answer", async () => {
     let lose = 1;
-    const port: RoomPort = {
-      claim: (id) => kotClient.claim(id),
-      setStatus: (id, s, e) => kotClient.setStatus(id, s, e),
-      thread: (r) => kotClient.thread(r),
-      download: (f) => kotClient.download(f),
-      invocations: () => kotClient.invocations(),
-      post: async (input) => {
-        const r = await kotClient.post(input);
-        if (input.final && lose-- > 0) throw new TypeError("fetch failed (response lost)");
-        return r;
-      },
-    };
-    const runs = makeRuns({ roomPort: port });
+    const runs = makeRuns({
+      roomPort: port({
+        post: async (input) => {
+          const r = await kotClient.post(input);
+          if (input.final && lose-- > 0) throw new TypeError("fetch failed (response lost)");
+          return r;
+        },
+      }),
+    });
     const inv = await call("@kot-dev глянь");
     await runs.take(inv);
     await answer(runs, runs.run(inv.id)!.thread_id!, "единственный ответ");
@@ -284,17 +403,13 @@ describe("delivery", () => {
   });
 
   test("a room outage keeps the answer and delivers it later", async () => {
-    let down = true;
-    const port: RoomPort = {
-      claim: (id) => kotClient.claim(id),
-      setStatus: (id, s, e) => (down ? Promise.reject(new TypeError("fetch failed")) : kotClient.setStatus(id, s, e)),
-      thread: (r) => kotClient.thread(r),
-      download: (f) => kotClient.download(f),
-      invocations: () => kotClient.invocations(),
-      post: (input) => (down ? Promise.reject(new TypeError("fetch failed")) : kotClient.post(input)),
-    };
-    down = false;
-    const runs = makeRuns({ roomPort: port });
+    let down = false;
+    const runs = makeRuns({
+      roomPort: port({
+        setStatus: (id, s, e) => (down ? Promise.reject(new TypeError("fetch failed")) : kotClient.setStatus(id, s, e)),
+        post: (input) => (down ? Promise.reject(new TypeError("fetch failed")) : kotClient.post(input)),
+      }),
+    });
     const inv = await call("@kot-dev глянь");
     await runs.take(inv);
     down = true;
@@ -305,20 +420,21 @@ describe("delivery", () => {
     expect(runs.run(inv.id)!.status).toBe("done");
     expect(finals(inv.root_id)).toHaveLength(1);
   });
+
+  test("a late 'running' after 'done' does not reopen the call in the room", async () => {
+    const runs = makeRuns();
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    await answer(runs, runs.run(inv.id)!.thread_id!, "готово");
+    await kotClient.setStatus(inv.id, "running");
+    expect(status(inv.id)).toBe("done");
+  });
 });
 
 describe("intake", () => {
   test("a network error while claiming leaves the call queued; it runs on the next try", async () => {
     let fail = 1;
-    const port: RoomPort = {
-      claim: (id) => (fail-- > 0 ? Promise.reject(new TypeError("fetch failed")) : kotClient.claim(id)),
-      setStatus: (id, s, e) => kotClient.setStatus(id, s, e),
-      thread: (r) => kotClient.thread(r),
-      download: (f) => kotClient.download(f),
-      invocations: () => kotClient.invocations(),
-      post: (i) => kotClient.post(i),
-    };
-    const runs = makeRuns({ roomPort: port });
+    const runs = makeRuns({ roomPort: port({ claim: (id, seat) => (fail-- > 0 ? Promise.reject(new TypeError("fetch failed")) : kotClient.claim(id, seat)) }) });
     const inv = await call("@kot-dev глянь");
     await runs.take(inv);
     expect(runs.run(inv.id)).toBeNull();
@@ -329,7 +445,7 @@ describe("intake", () => {
     expect(runs.run(inv.id)!.status).toBe("running");
   });
 
-  test("guest calls get a worktree and accept-edits; the owner's own call does not share their thread", async () => {
+  test("guest calls and the owner's own calls never share a bb thread", async () => {
     const runs = makeRuns();
     const guest = await call("@kot-dev глянь");
     await runs.take(guest);

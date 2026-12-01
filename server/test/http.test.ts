@@ -1,11 +1,11 @@
 // HTTP and WebSocket behaviour fixed after the slice 1 review.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBackup } from "../src/backup";
 import { startServer, type RoomServer } from "../src/http";
-import { cleanFileName, MAX_CHAIN_DEPTH, Room } from "../src/room";
+import { cleanFileName, MAX_CHAIN_DEPTH, Room, UPLOAD_BYTES_PER_DAY } from "../src/room";
 
 let dir: string;
 let room: Room;
@@ -51,6 +51,7 @@ test("one final answer per call: a retried final post returns the first", () => 
   const kot = room.addMember("kot");
   const vasya = room.addMember("vasya");
   room.addAgent(kot.member, "kot-dev");
+  room.updateAgent(kot.member, "kot-dev", { policy: "all" });
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
   const a = room.postMessage(kot.member, { channel: "general", text: "ответ", as_agent: "kot-dev", invocation_id: inv.id, final: true });
@@ -66,6 +67,7 @@ test("an agent post outside a call is the last step of a chain, not a fresh star
   const kot = room.addMember("kot");
   room.addAgent(kot.member, "kot-dev");
   room.addAgent(kot.member, "kot-ops");
+  room.updateAgent(kot.member, "kot-ops", { policy: "all" });
   room.setChannelAgent(kot.member, "general", "kot-ops", true);
   const r = room.postMessage(kot.member, { channel: "general", text: "@kot-ops go", as_agent: "kot-dev" });
   expect(r.invocations[0]!.depth).toBe(MAX_CHAIN_DEPTH);
@@ -113,4 +115,38 @@ test("a cursor ahead of the log (restored backup) gets reset; a backup copy has 
   expect(copy.instance()).not.toBe(room.instance());
   expect(copy.instance()).toMatch(/^[0-9a-f]{16}$/);
   copy.close();
+});
+
+test("idle unauthenticated sockets never lock a member out; the oldest are closed instead", async () => {
+  const { token } = room.addMember("vasya");
+  const idle: WebSocket[] = [];
+  for (let i = 0; i < 60; i++) idle.push(new WebSocket(srv.url.replace("http", "ws") + "/api/ws"));
+  await Bun.sleep(300);
+  const s = await socket(token);
+  expect(s.got.some((m) => m.type === "ready")).toBe(true);
+  expect(s.state.closed).toBe(false);
+  for (const w of idle) w.close();
+  s.ws.close();
+});
+
+test("a refused upload (quota) leaves no bytes on disk", async () => {
+  const { token, member } = room.addMember("vasya");
+  room.db.query(`INSERT INTO files (id, sha256, name, mime, size, uploader_id, created_at) VALUES ('f_x', 'x', 'x', 'x', ?, ?, ?)`).run(UPLOAD_BYTES_PER_DAY, member.id, Date.now());
+  const r = await fetch(`${srv.url}/api/files`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: crypto.getRandomValues(new Uint8Array(1000)) });
+  expect(r.status).toBe(429);
+  expect(existsSync(join(dir, "files")) ? readdirSync(join(dir, "files")).length : 0).toBe(0);
+});
+
+test("claim: the same seat may claim again after a lost response; another seat may not; final statuses stay final", () => {
+  const kot = room.addMember("kot");
+  const vasya = room.addMember("vasya");
+  room.addAgent(kot.member, "kot-dev");
+  room.updateAgent(kot.member, "kot-dev", { policy: "all" });
+  room.setChannelAgent(kot.member, "general", "kot-dev", true);
+  const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
+  expect(room.claimInvocation(kot.member, inv.id, "seat_a").claimed).toBe(true);
+  expect(room.claimInvocation(kot.member, inv.id, "seat_a").claimed).toBe(true);
+  expect(room.claimInvocation(kot.member, inv.id, "seat_b").claimed).toBe(false);
+  room.setInvocationStatus(kot.member, inv.id, "done");
+  expect(room.setInvocationStatus(kot.member, inv.id, "running").status).toBe("done");
 });

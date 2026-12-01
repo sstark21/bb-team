@@ -11,7 +11,7 @@ export function AgentsPanel({ data, rpc, onClose }: { data: TeamState; rpc: Rpc;
   }, [rpc]);
   const mine = data.agents.filter((a) => a.mine);
   const others = data.agents.filter((a) => !a.mine);
-  const blank = { handle: "", title: "", projectId: "", preset: "", policy: "all" as "all" | "owner", channels: ["general"] };
+  const blank = { handle: "", title: "", projectId: "", preset: "", policy: "owner" as "all" | "owner", channels: ["general"] };
   const [form, setForm] = useState(blank);
   const editing = mine.some((a) => a.handle === form.handle);
   const edit = (a: TeamState["agents"][number]) =>
@@ -107,13 +107,16 @@ export function AgentsPanel({ data, rpc, onClose }: { data: TeamState; rpc: Rpc;
                 ))}
               </select>
             </label>
-            <label className="space-y-1 text-xs">
+            <div className="space-y-1 text-xs">
               <span className="text-muted-foreground">Кто может вызывать</span>
-              <select className={input} value={form.policy} onChange={(e) => setForm({ ...form, policy: e.target.value as "all" | "owner" })}>
-                <option value="all">все в канале</option>
-                <option value="owner">только я</option>
-              </select>
-            </label>
+              <label className="flex items-start gap-2 pt-1 text-sm">
+                <input type="checkbox" className="mt-1" checked={form.policy === "all"} onChange={(e) => setForm({ ...form, policy: e.target.checked ? "all" : "owner" })} />
+                <span>
+                  Открыть для команды: вызывать могут все в канале
+                  <span className="block text-xs text-muted-foreground">Без галки агент отвечает только вам. Вызовы коллег идут в отдельной рабочей копии, но могут читать файлы на вашем Mac вне её (запрещено только инструкцией).</span>
+                </span>
+              </label>
+            </div>
             <div className="space-y-1 text-xs">
               <span className="text-muted-foreground">Каналы</span>
               <div className="flex flex-wrap gap-3 pt-1">

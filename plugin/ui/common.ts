@@ -28,6 +28,8 @@ export function invocationText(i: PageInvocation): string {
       return i.owner_online ? "передаю в bb хозяина…" : `в очереди: получит, когда bb @${i.owner} будет онлайн`;
     case "delivered":
       return "bb хозяина принял вызов";
+    case "needs_owner":
+      return `ждёт подтверждения @${i.owner} в его bb`;
     case "running":
       return "работает в bb хозяина";
     case "done":

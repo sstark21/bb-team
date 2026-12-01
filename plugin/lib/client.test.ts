@@ -41,6 +41,7 @@ test("REST: bad token is 401, files round-trip, agents are owner-only", async ()
   expect(file.name).toBe("макет.txt");
   expect(new TextDecoder().decode(await kot.download(file.id))).toBe("макет v1");
   await kot.addAgent("kot-dev", "dev");
+  await kot.updateAgent("kot-dev", { policy: "all" });
   await expect(vasya.setChannelAgent("general", "kot-dev", true)).rejects.toThrow("only the owner");
   await kot.setChannelAgent("general", "kot-dev", true);
 });

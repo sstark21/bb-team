@@ -4,7 +4,7 @@
 // /api/ws authenticates with its first message {type:"auth", token, since}
 // so the token never lands in a URL or proxy log.
 import { createHash } from "node:crypto";
-import { mkdirSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
@@ -12,10 +12,17 @@ import { MIN_PLUGIN_VERSION, Room, RoomError, SERVER_VERSION, type Member, type 
 
 export { MAX_FILE_BYTES };
 const REPLAY_LIMIT = 2000;
-/** Sockets that connected but have not authenticated yet. */
-const MAX_PENDING_SOCKETS = 50;
+/**
+ * Sockets that connected but have not authenticated yet. A new connection is
+ * always accepted; when there are too many (per address or overall) the
+ * OLDEST unauthenticated socket is closed. A member authenticates within
+ * milliseconds, so idle sockets of someone else cannot lock members out.
+ */
+const MAX_PENDING_PER_IP = 20;
+const MAX_PENDING_SOCKETS = 500;
+const AUTH_TIMEOUT_MS = 3000;
 
-type WsData = { member: Member | null; tokenGen: number; authTimer: ReturnType<typeof setTimeout> | null };
+type WsData = { member: Member | null; tokenGen: number; ip: string; authTimer: ReturnType<typeof setTimeout> | null };
 
 export type RoomServer = { server: Server<WsData>; url: string; stop: () => void; online: () => string[] };
 
@@ -31,7 +38,22 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
   mkdirSync(join(opts.dataDir, "files"), { recursive: true });
   const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
-  let pending = 0;
+  /** Unauthenticated sockets, oldest first (Set keeps insertion order). */
+  const pendingAll = new Set<ServerWebSocket<WsData>>();
+  const pendingByIp = new Map<string, Set<ServerWebSocket<WsData>>>();
+  const unpend = (ws: ServerWebSocket<WsData>) => {
+    pendingAll.delete(ws);
+    const set = pendingByIp.get(ws.data.ip);
+    set?.delete(ws);
+    if (set && !set.size) pendingByIp.delete(ws.data.ip);
+  };
+  const evictOldest = (set: Set<ServerWebSocket<WsData>>) => {
+    const oldest = set.values().next().value;
+    if (oldest) {
+      unpend(oldest);
+      oldest.close(4002, "too many unauthenticated connections");
+    }
+  };
   const info = () => ({ version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION, instance: room.instance() });
 
   const online = () => [...sockets.entries()].filter(([, s]) => s.size > 0).map(([id]) => id);
@@ -120,23 +142,31 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     if (m === "POST" && p === "/api/files") {
       const len = Number(req.headers.get("content-length") ?? "0");
       if (len > MAX_FILE_BYTES) throw new RoomError(413, `file is larger than ${MAX_FILE_BYTES / 1024 / 1024} MB`);
-      const buf = new Uint8Array(await req.arrayBuffer());
-      if (!buf.length) throw new RoomError(400, "empty file");
-      if (buf.length > MAX_FILE_BYTES) throw new RoomError(413, "file too large");
-      const sha = createHash("sha256").update(buf).digest("hex");
-      const path = filePath(opts.dataDir, sha);
-      if (!existsSync(path)) {
-        mkdirSync(join(opts.dataDir, "files", sha.slice(0, 2)), { recursive: true });
-        await Bun.write(path, buf);
-      }
       let name: string;
       try {
         name = decodeURIComponent(req.headers.get("x-file-name") ?? "file");
       } catch {
         throw new RoomError(400, "x-file-name must be percent-encoded UTF-8");
       }
-      const file = room.addFile(me, { sha256: sha, name, mime: req.headers.get("content-type") ?? "application/octet-stream", size: buf.length });
-      return json({ file }, 201);
+      if (len) room.checkUploadQuota(me, len);
+      const buf = new Uint8Array(await req.arrayBuffer());
+      if (!buf.length) throw new RoomError(400, "empty file");
+      if (buf.length > MAX_FILE_BYTES) throw new RoomError(413, "file too large");
+      room.checkUploadQuota(me, buf.length); // checked before any byte is written
+      const sha = createHash("sha256").update(buf).digest("hex");
+      const path = filePath(opts.dataDir, sha);
+      const fresh = !existsSync(path);
+      if (fresh) {
+        mkdirSync(join(opts.dataDir, "files", sha.slice(0, 2)), { recursive: true });
+        await Bun.write(path, buf);
+      }
+      try {
+        const file = room.addFile(me, { sha256: sha, name, mime: req.headers.get("content-type") ?? "application/octet-stream", size: buf.length });
+        return json({ file }, 201);
+      } catch (e) {
+        if (fresh && !room.shaInUse(sha)) rmSync(path, { force: true }); // a refused upload leaves nothing behind
+        throw e;
+      }
     }
     if (m === "GET" && (mm = p.match(/^\/api\/files\/(f_[0-9a-f]+)$/))) {
       const f = room.file(mm[1]!);
@@ -161,7 +191,11 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     }
     if (m === "GET" && p === "/api/invocations/pending") return json({ invocations: room.pendingFor(me) });
     if (m === "GET" && p === "/api/invocations") return json({ invocations: room.recentInvocations() });
-    if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/claim$/))) return json(room.claimInvocation(me, mm[1]!));
+    if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/claim$/))) {
+      const b = req.headers.get("content-type")?.includes("json") ? await body() : {};
+      const seat = typeof b.seat === "string" && /^[a-z0-9_-]{8,64}$/i.test(b.seat) ? b.seat : null;
+      return json(room.claimInvocation(me, mm[1]!, seat));
+    }
     if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/status$/))) {
       const b = await body();
       return json({ invocation: room.setInvocationStatus(me, mm[1]!, b.status as never, typeof b.error === "string" ? b.error : null) });
@@ -177,8 +211,9 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       const url = new URL(req.url);
       if (url.pathname === "/healthz") return json({ ok: true, version: SERVER_VERSION });
       if (url.pathname === "/api/ws") {
-        if (pending >= MAX_PENDING_SOCKETS) return json({ error: "too many connections" }, 503);
-        if (srv.upgrade(req, { data: { member: null, tokenGen: 0, authTimer: null } })) return undefined;
+        // Behind the Cloudflare tunnel every request comes from cloudflared; the client address is in this header.
+        const ip = req.headers.get("cf-connecting-ip") ?? srv.requestIP(req)?.address ?? "?";
+        if (srv.upgrade(req, { data: { member: null, tokenGen: 0, ip, authTimer: null } })) return undefined;
         return json({ error: "websocket upgrade expected" }, 400);
       }
       if (!url.pathname.startsWith("/api/")) return json({ error: "not found" }, 404);
@@ -195,8 +230,13 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     websocket: {
       idleTimeout: 120,
       open(ws) {
-        pending++;
-        ws.data.authTimer = setTimeout(() => ws.close(4001, "auth timeout"), 10_000);
+        pendingAll.add(ws);
+        if (!pendingByIp.has(ws.data.ip)) pendingByIp.set(ws.data.ip, new Set());
+        const mine = pendingByIp.get(ws.data.ip)!;
+        mine.add(ws);
+        if (mine.size > MAX_PENDING_PER_IP) evictOldest(mine);
+        if (pendingAll.size > MAX_PENDING_SOCKETS) evictOldest(pendingAll);
+        ws.data.authTimer = setTimeout(() => ws.close(4001, "auth timeout"), AUTH_TIMEOUT_MS);
       },
       message(ws, raw) {
         let msg: { type?: string; token?: string; since?: number };
@@ -211,7 +251,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
           if (!me) return ws.close(4001, "unauthorized");
           if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
           ws.data.authTimer = null;
-          pending--;
+          unpend(ws);
           ws.data.member = me;
           ws.data.tokenGen = room.tokenGen(me.id) ?? 0;
           if (!sockets.has(me.id)) sockets.set(me.id, new Set());
@@ -234,7 +274,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       close(ws) {
         if (ws.data.authTimer) {
           clearTimeout(ws.data.authTimer);
-          pending--;
+          unpend(ws);
         }
         const me = ws.data.member;
         if (!me) return;

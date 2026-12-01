@@ -36,7 +36,9 @@ export const messageSchema = z.object({
   final: z.number().optional(),
   created_at: z.number(),
 });
-export const invocationStatusSchema = z.enum(["queued", "delivered", "running", "done", "failed"]);
+/** `needs_owner`: the bb thread waits for its owner's approval (a permission prompt or a question). */
+export const invocationStatusSchema = z.enum(["queued", "delivered", "running", "needs_owner", "done", "failed"]);
+export const FINAL_STATUSES = ["done", "failed"] as const;
 export const invocationSchema = z.object({
   id: z.string(),
   agent_id: z.string(),
@@ -49,6 +51,8 @@ export const invocationSchema = z.object({
   depth: z.number(),
   status: invocationStatusSchema,
   error: z.string().nullable(),
+  /** Which seat (one bb install) took the call; only that seat may close it as lost. */
+  claimed_by: z.string().nullable().optional(),
   created_at: z.number(),
   updated_at: z.number(),
 });

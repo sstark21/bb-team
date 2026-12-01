@@ -13,10 +13,12 @@ export { MAX_CHAIN_DEPTH, MAX_TEXT };
 export type { Agent, Channel, FileMeta, Invocation, InvocationStatus, Member, Message, Skip };
 export type RoomEvent = RawRoomEvent;
 
-export const SERVER_VERSION = "0.2.0";
-export const MIN_PLUGIN_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.3.0";
+export const MIN_PLUGIN_VERSION = "0.3.0";
 /** Invocations of one agent per hour by people other than its owner. */
 export const GUEST_CALLS_PER_HOUR = 20;
+/** Invocations of one agent per hour by its owner: stops loops even if a guard is bypassed. */
+export const OWNER_CALLS_PER_HOUR = 60;
 /** Bytes one member may upload per 24 hours. */
 export const UPLOAD_BYTES_PER_DAY = 1024 * 1024 * 1024;
 
@@ -62,6 +64,7 @@ const SCHEMA = [
 const ADDED_COLUMNS: [table: string, column: string, ddl: string][] = [
   ["messages", "final", "ALTER TABLE messages ADD COLUMN final INTEGER NOT NULL DEFAULT 0"],
   ["members", "token_gen", "ALTER TABLE members ADD COLUMN token_gen INTEGER NOT NULL DEFAULT 1"],
+  ["invocations", "claimed_by", "ALTER TABLE invocations ADD COLUMN claimed_by TEXT"],
 ];
 const AFTER_COLUMNS = [
   // at most one final answer per invocation: a retried post returns the first one
@@ -198,7 +201,7 @@ export class Room {
       this.db.query(`UPDATE agents SET removed_at = NULL, title = ? WHERE id = ?`).run(title.slice(0, 200), old.id);
     } else {
       if (this.handleTaken(handle)) throw new RoomError(409, `handle ${handle} is taken`);
-      this.db.query(`INSERT INTO agents (id, handle, owner_id, title, policy, created_at) VALUES (?, ?, ?, ?, 'all', ?)`).run(id("a"), handle, owner.id, title.slice(0, 200), this.now());
+      this.db.query(`INSERT INTO agents (id, handle, owner_id, title, policy, created_at) VALUES (?, ?, ?, ?, 'owner', ?)`).run(id("a"), handle, owner.id, title.slice(0, 200), this.now());
     }
     const agent = this.agentByHandle(handle)!;
     this.emit("agent.updated", { agent });
@@ -288,12 +291,21 @@ export class Room {
 
   addFile(uploader: Member, meta: { sha256: string; name: string; mime: string; size: number }): FileMeta {
     const name = cleanFileName(meta.name);
-    const used = (this.db.query(`SELECT COALESCE(SUM(size), 0) n FROM files WHERE uploader_id = ? AND created_at > ?`).get(uploader.id, this.now() - 86400_000) as { n: number }).n;
-    if (used + meta.size > UPLOAD_BYTES_PER_DAY) throw new RoomError(429, "upload quota: 1 GB per 24 hours");
+    this.checkUploadQuota(uploader, meta.size);
     const f: FileMeta = { id: id("f"), sha256: meta.sha256, name, mime: meta.mime.slice(0, 100) || "application/octet-stream", size: meta.size, uploader_id: uploader.id, created_at: this.now() };
     this.db.query(`INSERT INTO files (id, sha256, name, mime, size, uploader_id, created_at) VALUES ($id, $sha256, $name, $mime, $size, $uploader_id, $created_at)`).run(f);
     return f;
   }
+  /** Throws 429 when this upload would exceed the member's daily quota. Called before bytes touch the disk. */
+  checkUploadQuota(uploader: Member, size: number) {
+    const used = (this.db.query(`SELECT COALESCE(SUM(size), 0) n FROM files WHERE uploader_id = ? AND created_at > ?`).get(uploader.id, this.now() - 86400_000) as { n: number }).n;
+    if (used + size > UPLOAD_BYTES_PER_DAY) throw new RoomError(429, "upload quota: 1 GB per 24 hours");
+  }
+  /** Any file record still points at these bytes. */
+  shaInUse(sha: string): boolean {
+    return !!this.db.query(`SELECT 1 FROM files WHERE sha256 = ? LIMIT 1`).get(sha);
+  }
+
   file(id: string): FileMeta | null {
     return (this.db.query(`SELECT * FROM files WHERE id = ?`).get(id) as FileMeta | null) ?? null;
   }
@@ -375,7 +387,14 @@ export class Room {
     const byOwner = author.kind === "member" && caller.id === agent.owner_id;
     if (agent.policy === "owner" && !byOwner) return "агент отвечает только хозяину";
     if (parentDepth + 1 > MAX_CHAIN_DEPTH) return `цепочка агентов длиннее ${MAX_CHAIN_DEPTH}`;
-    if (!byOwner) {
+    if (byOwner) {
+      const n = (
+        this.db
+          .query(`SELECT COUNT(*) n FROM invocations WHERE agent_id = ? AND created_at > ? AND requested_by_kind = 'member' AND requested_by_id = owner_id`)
+          .get(agent.id, this.now() - 3600_000) as { n: number }
+      ).n;
+      if (n >= OWNER_CALLS_PER_HOUR) return `лимит ${OWNER_CALLS_PER_HOUR} вызовов в час`;
+    } else {
       const n = (
         this.db
           .query(`SELECT COUNT(*) n FROM invocations WHERE agent_id = ? AND created_at > ? AND NOT (requested_by_kind = 'member' AND requested_by_id = owner_id)`)
@@ -452,21 +471,28 @@ export class Room {
   }
 
   /** The owner's bb takes an invocation. Only one claim wins; repeats by the owner are idempotent. */
-  claimInvocation(owner: Member, invocationId: string): { invocation: Invocation; claimed: boolean } {
+  /**
+   * The owner's bb takes a queued invocation. `seat` identifies the bb install;
+   * a repeated claim by the same seat (lost response) returns claimed again.
+   */
+  claimInvocation(owner: Member, invocationId: string, seat: string | null = null): { invocation: Invocation; claimed: boolean } {
     const inv = this.invocation(invocationId);
     if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
     if (inv.owner_id !== owner.id) throw new RoomError(403, "not your agent's invocation");
-    const r = this.db.query(`UPDATE invocations SET status = 'delivered', updated_at = ? WHERE id = ? AND status = 'queued'`).run(this.now(), inv.id);
+    const r = this.db.query(`UPDATE invocations SET status = 'delivered', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'queued'`).run(seat, this.now(), inv.id);
     const fresh = this.invocation(inv.id)!;
     if (r.changes) this.emit("invocation.updated", { invocation: fresh });
-    return { invocation: fresh, claimed: r.changes > 0 };
+    const again = !r.changes && !!seat && fresh.claimed_by === seat && fresh.status === "delivered";
+    return { invocation: fresh, claimed: r.changes > 0 || again };
   }
 
   setInvocationStatus(owner: Member, invocationId: string, status: InvocationStatus, error?: string | null): Invocation {
     const inv = this.invocation(invocationId);
     if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
     if (inv.owner_id !== owner.id) throw new RoomError(403, "not your agent's invocation");
-    if (!["queued", "delivered", "running", "done", "failed"].includes(status)) throw new RoomError(400, `bad status ${status}`);
+    if (!["queued", "delivered", "running", "needs_owner", "done", "failed"].includes(status)) throw new RoomError(400, `bad status ${status}`);
+    // done and failed are final: a late "running" never reopens a finished call
+    if ((inv.status === "done" || inv.status === "failed") && status !== inv.status) return inv;
     this.db.query(`UPDATE invocations SET status = ?, error = ?, updated_at = ? WHERE id = ?`).run(status, error?.slice(0, 2000) ?? null, this.now(), inv.id);
     const fresh = this.invocation(inv.id)!;
     this.emit("invocation.updated", { invocation: fresh });

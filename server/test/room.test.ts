@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backupDue, runBackup } from "../src/backup";
-import { GUEST_CALLS_PER_HOUR, MAX_CHAIN_DEPTH, parseMentions, Room, RoomError } from "../src/room";
+import { GUEST_CALLS_PER_HOUR, MAX_CHAIN_DEPTH, OWNER_CALLS_PER_HOUR, parseMentions, Room, RoomError } from "../src/room";
 
 let dir: string;
 let room: Room;
@@ -19,7 +19,8 @@ afterEach(() => {
 const setup = () => {
   const kot = room.addMember("kot");
   const vasya = room.addMember("vasya");
-  const agent = room.addAgent(kot.member, "kot-dev", "Kot's dev agent");
+  room.addAgent(kot.member, "kot-dev", "Kot's dev agent");
+  const agent = room.updateAgent(kot.member, "kot-dev", { policy: "all" }); // opened to the team on purpose
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   return { kot, vasya, agent };
 };
@@ -116,6 +117,7 @@ describe("invocations", () => {
     const { kot, vasya } = setup();
     const petya = room.addMember("petya");
     room.addAgent(petya.member, "petya-bot");
+    room.updateAgent(petya.member, "petya-bot", { policy: "all" });
     room.setChannelAgent(petya.member, "general", "petya-bot", true);
     let inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev go" }).invocations[0]!;
     const turns: [typeof kot, string, string][] = [
@@ -137,11 +139,21 @@ describe("invocations", () => {
     expect(Math.max(...depths)).toBe(MAX_CHAIN_DEPTH);
   });
 
-  test("guest calls are rate-limited per agent per hour; owner calls are not", () => {
+  test("guest calls are rate-limited per agent per hour; owner calls have their own, higher limit", () => {
     const { kot, vasya } = setup();
     for (let i = 0; i < GUEST_CALLS_PER_HOUR; i++) expect(room.postMessage(vasya.member, { channel: "general", text: `@kot-dev ${i}` }).invocations).toHaveLength(1);
     expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev more" }).skipped[0]!.reason).toContain("лимит");
-    expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev mine" }).invocations).toHaveLength(1);
+    for (let i = 0; i < OWNER_CALLS_PER_HOUR; i++) expect(room.postMessage(kot.member, { channel: "general", text: `@kot-dev mine ${i}` }).invocations).toHaveLength(1);
+    expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev loop" }).skipped[0]!.reason).toContain("лимит 60");
+  });
+
+  test("a new agent answers only its owner until the owner opens it", () => {
+    const kot = room.addMember("kot");
+    const vasya = room.addMember("vasya");
+    expect(room.addAgent(kot.member, "kot-dev").policy).toBe("owner");
+    room.setChannelAgent(kot.member, "general", "kot-dev", true);
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).skipped[0]!.reason).toContain("только хозяину");
+    expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(1);
   });
 
   test("a revoked owner's agent is not invoked", () => {

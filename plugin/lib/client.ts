@@ -133,8 +133,9 @@ export class RoomClient {
   invocations() {
     return this.call(invocationsResult, "GET", "/api/invocations");
   }
-  claim(id: string) {
-    return this.call(claimResult, "POST", `/api/invocations/${encodeURIComponent(id)}/claim`);
+  /** `seat` identifies this bb install: a repeated claim by the same seat succeeds again. */
+  claim(id: string, seat?: string) {
+    return this.call(claimResult, "POST", `/api/invocations/${encodeURIComponent(id)}/claim`, seat ? { seat } : {});
   }
   setStatus(id: string, status: InvocationStatus, error?: string | null) {
     return this.call(z.object({ invocation: invocationSchema }), "POST", `/api/invocations/${encodeURIComponent(id)}/status`, { status, error: error ?? null });
