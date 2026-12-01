@@ -7,12 +7,15 @@ import { createHash } from "node:crypto";
 import { mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
+import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
 import { MIN_PLUGIN_VERSION, Room, RoomError, SERVER_VERSION, type Member, type RoomEvent } from "./room";
 
-export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+export { MAX_FILE_BYTES };
 const REPLAY_LIMIT = 2000;
+/** Sockets that connected but have not authenticated yet. */
+const MAX_PENDING_SOCKETS = 50;
 
-type WsData = { member: Member | null; authTimer: ReturnType<typeof setTimeout> | null };
+type WsData = { member: Member | null; tokenGen: number; authTimer: ReturnType<typeof setTimeout> | null };
 
 export type RoomServer = { server: Server<WsData>; url: string; stop: () => void; online: () => string[] };
 
@@ -28,6 +31,8 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
   mkdirSync(join(opts.dataDir, "files"), { recursive: true });
   const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
+  let pending = 0;
+  const info = () => ({ version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION, instance: room.instance() });
 
   const online = () => [...sockets.entries()].filter(([, s]) => s.size > 0).map(([id]) => id);
   const sendAll = (msg: unknown) => {
@@ -39,24 +44,33 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     for (const ws of sockets.get(memberId) ?? []) ws.close(4001, reason);
   };
 
-  room.onEvent = (e: RoomEvent) => {
-    sendAll({ type: "event", event: e });
-    if (e.type === "member.updated") {
-      const m = (e.payload as { member: Member }).member;
-      if (m.revoked_at) closeMember(m.id, "revoked");
-    }
+  // Events reach sockets in id order exactly once. Events written by another
+  // process (team-admin) are picked up from the table by the sweep below.
+  let broadcastUpTo = room.lastEventId();
+  const fanOut = () => {
+    if (room.lastEventId() <= broadcastUpTo) return;
+    const { events } = room.eventsSince(broadcastUpTo, 1000);
+    for (const e of events) sendAll({ type: "event", event: e });
+    broadcastUpTo = events.at(-1)?.id ?? broadcastUpTo;
   };
+  room.onEvent = () => fanOut();
+  room.onCredentialsChanged = (id, reason) => closeMember(id, reason);
 
-  // A member revoked by `team-admin` (another process) loses live sockets within 2 s.
+  // Revoke or rotate from `team-admin` (another process) closes live sockets within 2 s:
+  // every socket remembers the token generation it authenticated with.
   const sweep = setInterval(() => {
-    for (const id of sockets.keys()) if (!room.isActive(id)) closeMember(id, "revoked");
+    for (const [id, set] of sockets) {
+      const gen = room.tokenGen(id);
+      for (const ws of set) if (gen === null || gen !== ws.data.tokenGen) ws.close(4001, gen === null ? "revoked" : "token changed");
+    }
+    fanOut();
   }, 2000);
   // Keeps Cloudflare and NATs from idling the connection out.
   const ping = setInterval(() => sendAll({ type: "ping", at: Date.now() }), 30_000);
 
   const state = (me: Member) => ({
     me,
-    server: { version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION },
+    server: info(),
     channels: room.channels(),
     members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: online().includes(m.id) })),
     agents: room.agents(),
@@ -75,12 +89,12 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     };
     let mm: RegExpMatchArray | null;
 
-    if (m === "GET" && p === "/api/me") return json({ me, server: { version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION } });
+    if (m === "GET" && p === "/api/me") return json({ me, server: info() });
     if (m === "GET" && p === "/api/state") return json(state(me));
     if (m === "GET" && p === "/api/events") {
       const since = num(url.searchParams.get("since")) ?? 0;
       const limit = Math.min(num(url.searchParams.get("limit")) ?? 500, REPLAY_LIMIT);
-      return json({ ...room.eventsSince(since, limit), last_event_id: room.lastEventId() });
+      return json({ ...room.eventsSince(since, limit), last_event_id: room.lastEventId(), instance: room.instance() });
     }
     if (m === "GET" && p === "/api/messages") {
       const channel = url.searchParams.get("channel") ?? "general";
@@ -99,8 +113,9 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
         file_ids: Array.isArray(b.file_ids) ? b.file_ids.map(String) : [],
         as_agent: typeof b.as_agent === "string" ? b.as_agent : null,
         invocation_id: typeof b.invocation_id === "string" ? b.invocation_id : null,
+        final: b.final === true,
       });
-      return json(res, 201);
+      return json(res, res.duplicate ? 200 : 201);
     }
     if (m === "POST" && p === "/api/files") {
       const len = Number(req.headers.get("content-length") ?? "0");
@@ -114,7 +129,12 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
         mkdirSync(join(opts.dataDir, "files", sha.slice(0, 2)), { recursive: true });
         await Bun.write(path, buf);
       }
-      const name = decodeURIComponent(req.headers.get("x-file-name") ?? "file");
+      let name: string;
+      try {
+        name = decodeURIComponent(req.headers.get("x-file-name") ?? "file");
+      } catch {
+        throw new RoomError(400, "x-file-name must be percent-encoded UTF-8");
+      }
       const file = room.addFile(me, { sha256: sha, name, mime: req.headers.get("content-type") ?? "application/octet-stream", size: buf.length });
       return json({ file }, 201);
     }
@@ -157,7 +177,8 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       const url = new URL(req.url);
       if (url.pathname === "/healthz") return json({ ok: true, version: SERVER_VERSION });
       if (url.pathname === "/api/ws") {
-        if (srv.upgrade(req, { data: { member: null, authTimer: null } })) return undefined;
+        if (pending >= MAX_PENDING_SOCKETS) return json({ error: "too many connections" }, 503);
+        if (srv.upgrade(req, { data: { member: null, tokenGen: 0, authTimer: null } })) return undefined;
         return json({ error: "websocket upgrade expected" }, 400);
       }
       if (!url.pathname.startsWith("/api/")) return json({ error: "not found" }, 404);
@@ -174,6 +195,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     websocket: {
       idleTimeout: 120,
       open(ws) {
+        pending++;
         ws.data.authTimer = setTimeout(() => ws.close(4001, "auth timeout"), 10_000);
       },
       message(ws, raw) {
@@ -188,14 +210,20 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
           const me = room.authenticate(msg.token);
           if (!me) return ws.close(4001, "unauthorized");
           if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
+          ws.data.authTimer = null;
+          pending--;
           ws.data.member = me;
+          ws.data.tokenGen = room.tokenGen(me.id) ?? 0;
           if (!sockets.has(me.id)) sockets.set(me.id, new Set());
           sockets.get(me.id)!.add(ws);
           const since = typeof msg.since === "number" ? msg.since : room.lastEventId();
+          // Replay up to what was already broadcast; later events arrive through fanOut.
           const { events, more } = room.eventsSince(since, REPLAY_LIMIT);
-          ws.send(JSON.stringify({ type: "ready", me, server: { version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION }, last_event_id: room.lastEventId() }));
-          if (more) ws.send(JSON.stringify({ type: "reset", reason: `more than ${REPLAY_LIMIT} events missed` }));
-          else for (const e of events) ws.send(JSON.stringify({ type: "event", event: e }));
+          const replay = events.filter((e) => e.id <= broadcastUpTo);
+          ws.send(JSON.stringify({ type: "ready", me, server: info(), last_event_id: room.lastEventId() }));
+          // A cursor ahead of the log means the database was restored from a backup.
+          if (more || since > room.lastEventId()) ws.send(JSON.stringify({ type: "reset", reason: more ? `more than ${REPLAY_LIMIT} events missed` : "event log is behind the client cursor" }));
+          else for (const e of replay) ws.send(JSON.stringify({ type: "event", event: e }));
           ws.send(JSON.stringify({ type: "invocations", invocations: room.pendingFor(me) }));
           presence();
           log(`ws auth ${me.name} since ${since} replay ${events.length}${more ? "+" : ""}`);
@@ -204,7 +232,10 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
         if (msg.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
       },
       close(ws) {
-        if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
+        if (ws.data.authTimer) {
+          clearTimeout(ws.data.authTimer);
+          pending--;
+        }
         const me = ws.data.member;
         if (!me) return;
         sockets.get(me.id)?.delete(ws);

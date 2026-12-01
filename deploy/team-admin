@@ -17,4 +17,4 @@ if [ "${1:-}" = "status" ]; then
   ls -1t "$HERE/../backups" 2>/dev/null | grep sqlite | head -3
   exit 0
 fi
-exec "${COMPOSE[@]}" exec -T team bun src/admin.ts "$@"
+exec "${COMPOSE[@]}" exec -T team bun server/src/admin.ts "$@"

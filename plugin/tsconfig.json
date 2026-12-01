@@ -4,11 +4,22 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022", "DOM"],
-    "types": ["node"],
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "types": [
+      "node"
+    ],
     "noEmit": true,
     "skipLibCheck": true,
-    "jsx": "react-jsx"
+    "jsx": "react-jsx",
+    "resolveJsonModule": true
   },
-  "include": ["server.ts", "app.tsx", "lib/client.ts", "lib/agent.ts"]
+  "include": [
+    "server.ts",
+    "app.tsx",
+    "lib/*.ts",
+    "ui/*.tsx"
+  ]
 }

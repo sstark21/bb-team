@@ -6,7 +6,9 @@ name: bb-team
 
 services:
   team:
-    build: ../server
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
     image: bb-team/room:local
     restart: unless-stopped
     mem_limit: 256m

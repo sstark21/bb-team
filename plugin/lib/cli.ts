@@ -1,0 +1,105 @@
+// `bb team …` for people and agents. Publishing as the owner (`post`) is
+// refused inside threads the team plugin started and their sub-threads: an
+// agent answers only through its call (final answer, team_post), never as the
+// person who owns it.
+import { cliCommand, defineCli, PluginCliError, type PluginCliRegistration } from "@get-bb/plugin-sdk";
+import type { ConnectionStatus, Member, Message, PostResult, ServerInfo } from "./client";
+import type { RunRow } from "./runs";
+
+export type CliDeps = {
+  envFile: string;
+  pluginVersion: string;
+  configured: () => { url: string } | null;
+  connection: () => ConnectionStatus;
+  me: () => Member | null;
+  server: () => ServerInfo | null;
+  channels: () => { name: string; unread: number }[];
+  online: () => string[];
+  agentsText: () => string;
+  recentRuns: () => RunRow[];
+  read: (channel: string, limit: number, root: number | null) => Message[];
+  author: (m: Message) => string;
+  agentHandle: (agentId: string) => string;
+  post: (channel: string, text: string, root: number | null) => Promise<PostResult>;
+  /** True when the thread (or one of its ancestors) was started by the team plugin. */
+  insideTeamThread: (threadId: string) => Promise<boolean>;
+  reconnect: () => Promise<void>;
+};
+
+const ok = (s: string) => ({ exitCode: 0, stdout: s.endsWith("\n") ? s : `${s}\n` });
+const time = (ms: number) => new Date(ms).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const oneLine = (s: string, n: number) => {
+  const t = s.replace(/\s+/g, " ");
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+export function teamCli(d: CliDeps): PluginCliRegistration {
+  return defineCli({
+    name: "team",
+    summary: "Team chat (room server): status, read and post messages, agents",
+    commands: {
+      status: cliCommand({
+        summary: "Connection, me, channels, recent calls of my agents",
+        run: () => {
+          const cfg = d.configured();
+          const c = d.connection();
+          const lines = [
+            `config: ${d.envFile}`,
+            `  TEAM_URL   ${cfg?.url ?? "MISSING"}`,
+            `  TEAM_TOKEN ${cfg ? "set" : "MISSING"}`,
+            `connection: ${c.state}${c.error ? ` (${c.error})` : ""}`,
+            `me: ${d.me() ? `@${d.me()!.name}` : "-"}   server ${d.server()?.version ?? "-"}   plugin ${d.pluginVersion}`,
+            `channels: ${d.channels().map((x) => `#${x.name}`).join(" ") || "-"}   unread: ${d.channels().reduce((s, x) => s + x.unread, 0)}`,
+            `online: ${d.online().map((n) => `@${n}`).join(" ") || "-"}`,
+          ];
+          const runs = d.recentRuns();
+          if (runs.length) lines.push("recent calls of my agents:", ...runs.map((r) => `  ${r.invocation_id} ${r.status.padEnd(8)} ${time(r.created_at)} thread ${r.thread_id ?? "-"}`));
+          return ok(lines.join("\n"));
+        },
+      }),
+      post: cliCommand({
+        summary: "Post a message as yourself (people only; refused inside team threads)",
+        options: {
+          channel: { type: "string", description: "Channel", default: "general" },
+          root: { type: "integer", description: "Reply in the thread of this message id", min: 1, max: Number.MAX_SAFE_INTEGER },
+        },
+        positionals: [{ name: "text", description: "Message text", required: true, variadic: true }],
+        run: async ({ options, positionals }, ctx) => {
+          if (ctx.threadId && (await d.insideTeamThread(ctx.threadId)))
+            throw new PluginCliError("bb team post is disabled in threads started by the team chat", {
+              code: "forbidden",
+              hint: "Your final answer goes to the channel thread automatically; use the team_post tool for a short note.",
+            });
+          const text = positionals.text.join(" ").trim();
+          if (!text) throw new PluginCliError('usage: bb team post "<text>"');
+          const r = await d.post(options.channel, text, options.root ?? null);
+          const extra = [...r.invocations.map((i) => `called @${d.agentHandle(i.agent_id)}`), ...r.skipped.map((s) => `@${s.handle} not called: ${s.reason}`)];
+          return ok(`message ${r.message.id}${extra.length ? `\n${extra.join("\n")}` : ""}`);
+        },
+      }),
+      read: cliCommand({
+        summary: "Recent messages of a channel or one thread (local mirror)",
+        options: {
+          channel: { type: "string", description: "Channel", default: "general" },
+          n: { type: "integer", description: "How many root messages", min: 1, max: 200, default: 20, short: "n" },
+          root: { type: "integer", description: "Show this thread", min: 1, max: Number.MAX_SAFE_INTEGER },
+        },
+        run: ({ options }) => {
+          const rows = d.read(options.channel, options.n, options.root ?? null);
+          return ok(
+            rows.map((m) => `${m.id}${m.root_id ? ` ↳${m.root_id}` : ""}  ${time(m.created_at)}  ${d.author(m)}: ${oneLine(m.text, 200)}${m.files.length ? `  [${m.files.map((f) => f.name).join(", ")}]` : ""}`).join("\n") ||
+              "no messages",
+          );
+        },
+      }),
+      agents: cliCommand({ summary: "All agents and owners; mine with project", run: () => ok(d.agentsText() || "no agents") }),
+      reconnect: cliCommand({
+        summary: "Reload team.env and reconnect",
+        run: async () => {
+          await d.reconnect();
+          return ok("reconnecting");
+        },
+      }),
+    },
+  });
+}

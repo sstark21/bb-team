@@ -1,0 +1,8 @@
+**/node_modules
+**/dist
+data
+backups
+deploy
+test
+.git
+**/*.sqlite*

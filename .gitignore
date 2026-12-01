@@ -7,4 +7,4 @@ data/
 .env
 deploy/tunnel/*.json
 deploy/tunnel/config.yml
-deploy/backups/
+backups/

@@ -1,7 +1,7 @@
 // team-room server entry. Env:
 //   TEAM_DATA_DIR    database and files (default ./data)
 //   TEAM_BACKUP_DIR  daily backups (default $TEAM_DATA_DIR/backups)
-//   TEAM_BACKUP_HOUR local hour after which the daily backup runs (default 3)
+//   TEAM_BACKUP_HOUR UTC hour after which the daily backup runs (default 1)
 //   PORT             listen port (default 8787)
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
@@ -11,7 +11,7 @@ import { Room } from "./room";
 
 const dataDir = process.env.TEAM_DATA_DIR ?? "./data";
 const backupDir = process.env.TEAM_BACKUP_DIR ?? join(dataDir, "backups");
-const backupHour = Number(process.env.TEAM_BACKUP_HOUR ?? 3);
+const backupHour = Number(process.env.TEAM_BACKUP_HOUR ?? 1);
 mkdirSync(dataDir, { recursive: true });
 
 const room = new Room(join(dataDir, "team.sqlite"));

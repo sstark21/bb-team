@@ -1,44 +1,27 @@
 // Room client: REST calls and a self-healing WebSocket with cursor catch-up.
 // Runs in bb's plugin server (Node) and in Bun (tests, the e2e second member).
+// Everything that comes from the server is parsed with the protocol schemas.
+import { z } from "zod";
+import {
+  agentSchema,
+  channelSchema,
+  fileMetaSchema,
+  invocationSchema,
+  memberSchema,
+  messageSchema,
+  postResultSchema,
+  roomEventSchema,
+  roomStateSchema,
+  serverInfoSchema,
+  type InvocationStatus,
+  type Invocation,
+  type Member,
+  type PostInput,
+  type RoomEvent,
+  type ServerInfo,
+} from "./protocol";
 
-export type Member = { id: string; name: string; created_at: number; revoked_at: number | null; is_admin: number };
-export type MemberRow = { id: string; name: string; revoked: boolean; online: boolean };
-export type Agent = { id: string; handle: string; owner_id: string; title: string; policy: "all" | "owner"; created_at: number; removed_at: number | null };
-export type Channel = { id: string; name: string; topic: string; created_at: number; agent_ids: string[] };
-export type FileMeta = { id: string; sha256: string; name: string; mime: string; size: number; uploader_id: string; created_at: number };
-export type Message = {
-  id: number;
-  channel_id: string;
-  root_id: number | null;
-  author_kind: "member" | "agent";
-  author_id: string;
-  text: string;
-  mentions: string[];
-  files: FileMeta[];
-  invocation_id: string | null;
-  created_at: number;
-};
-export type InvocationStatus = "queued" | "delivered" | "running" | "done" | "failed";
-export type Invocation = {
-  id: string;
-  agent_id: string;
-  owner_id: string;
-  channel_id: string;
-  root_id: number;
-  message_id: number;
-  requested_by_kind: "member" | "agent";
-  requested_by_id: string;
-  depth: number;
-  status: InvocationStatus;
-  error: string | null;
-  created_at: number;
-  updated_at: number;
-};
-export type RoomEvent = { id: number; type: string; payload: unknown; created_at: number };
-export type ServerInfo = { version: string; minPluginVersion: string };
-export type RoomState = { me: Member; server: ServerInfo; channels: Channel[]; members: MemberRow[]; agents: Agent[]; last_event_id: number };
-export type PostInput = { channel: string; text: string; root_id?: number | null; file_ids?: string[]; as_agent?: string | null; invocation_id?: string | null };
-export type PostResult = { message: Message; invocations: Invocation[]; skipped: { handle: string; reason: string }[] };
+export * from "./protocol";
 
 export class RoomHttpError extends Error {
   constructor(
@@ -47,6 +30,23 @@ export class RoomHttpError extends Error {
   ) {
     super(message);
   }
+  /** The server refused for good (bad input, gone, forbidden); retrying will not help. */
+  get permanent() {
+    return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 429;
+  }
+}
+
+const meResult = z.object({ me: memberSchema, server: serverInfoSchema });
+const eventsResult = z.object({ events: z.array(z.unknown()), more: z.boolean(), last_event_id: z.number(), instance: z.string().optional() });
+const messagesResult = z.object({ messages: z.array(messageSchema) });
+const threadResult = z.object({ messages: z.array(messageSchema), invocations: z.array(invocationSchema) });
+const invocationsResult = z.object({ invocations: z.array(invocationSchema) });
+const claimResult = z.object({ invocation: invocationSchema, claimed: z.boolean() });
+
+/** Events of unknown types (a newer server) are skipped, not fatal. */
+export function parseEvent(raw: unknown): RoomEvent | null {
+  const r = roomEventSchema.safeParse(raw);
+  return r.success ? r.data : null;
 }
 
 export class RoomClient {
@@ -59,7 +59,7 @@ export class RoomClient {
     this.url = url.replace(/\/+$/, "");
   }
 
-  private async call<T>(method: string, path: string, body?: unknown, raw?: { bytes: Uint8Array; name: string; mime: string }): Promise<T> {
+  private async call<S extends z.ZodType>(schema: S, method: string, path: string, body?: unknown, raw?: { bytes: Uint8Array; name: string; mime: string }): Promise<z.infer<S>> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
     let payload: BodyInit | undefined;
     if (raw) {
@@ -79,72 +79,80 @@ export class RoomClient {
       data = { error: text.slice(0, 300) };
     }
     if (!res.ok) throw new RoomHttpError(res.status, (data as { error?: string } | null)?.error ?? `HTTP ${res.status}`);
-    return data as T;
+    const parsed = schema.safeParse(data);
+    if (!parsed.success) throw new Error(`unexpected response from ${method} ${path}: ${parsed.error.issues[0]?.message ?? "bad shape"}`);
+    return parsed.data;
   }
 
   me() {
-    return this.call<{ me: Member; server: ServerInfo }>("GET", "/api/me");
+    return this.call(meResult, "GET", "/api/me");
   }
   state() {
-    return this.call<RoomState>("GET", "/api/state");
+    return this.call(roomStateSchema, "GET", "/api/state");
   }
-  events(since: number, limit = 500) {
-    return this.call<{ events: RoomEvent[]; more: boolean; last_event_id: number }>("GET", `/api/events?since=${since}&limit=${limit}`);
+  async events(since: number, limit = 500) {
+    const r = await this.call(eventsResult, "GET", `/api/events?since=${since}&limit=${limit}`);
+    return { ...r, events: r.events.map(parseEvent).filter((e): e is RoomEvent => e !== null) };
   }
   messages(channel: string, opts: { before?: number; limit?: number; replies?: boolean } = {}) {
     const q = new URLSearchParams({ channel });
     if (opts.before) q.set("before", String(opts.before));
     if (opts.limit) q.set("limit", String(opts.limit));
     if (opts.replies) q.set("replies", "1");
-    return this.call<{ messages: Message[] }>("GET", `/api/messages?${q}`);
+    return this.call(messagesResult, "GET", `/api/messages?${q}`);
   }
   thread(rootId: number) {
-    return this.call<{ messages: Message[]; invocations: Invocation[] }>("GET", `/api/threads/${rootId}`);
+    return this.call(threadResult, "GET", `/api/threads/${rootId}`);
   }
   post(input: PostInput) {
-    return this.call<PostResult>("POST", "/api/messages", input);
+    return this.call(postResultSchema, "POST", "/api/messages", input);
   }
   upload(bytes: Uint8Array, name: string, mime: string) {
-    return this.call<{ file: FileMeta }>("POST", "/api/files", undefined, { bytes, name, mime });
+    return this.call(z.object({ file: fileMetaSchema }), "POST", "/api/files", undefined, { bytes, name, mime });
   }
   async download(fileId: string): Promise<Uint8Array> {
-    const res = await this.fetchImpl(`${this.url}/api/files/${fileId}`, { headers: { authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(120_000) });
+    const res = await this.fetchImpl(`${this.url}/api/files/${encodeURIComponent(fileId)}`, { headers: { authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(120_000) });
     if (!res.ok) throw new RoomHttpError(res.status, `download ${fileId}: HTTP ${res.status}`);
     return new Uint8Array(await res.arrayBuffer());
   }
   addAgent(handle: string, title = "") {
-    return this.call<{ agent: Agent }>("POST", "/api/agents", { handle, title });
+    return this.call(z.object({ agent: agentSchema }), "POST", "/api/agents", { handle, title });
   }
   updateAgent(handle: string, patch: { title?: string; policy?: "all" | "owner" }) {
-    return this.call<{ agent: Agent }>("PATCH", `/api/agents/${encodeURIComponent(handle)}`, patch);
+    return this.call(z.object({ agent: agentSchema }), "PATCH", `/api/agents/${encodeURIComponent(handle)}`, patch);
   }
   removeAgent(handle: string) {
-    return this.call<{ agent: Agent }>("DELETE", `/api/agents/${encodeURIComponent(handle)}`);
+    return this.call(z.object({ agent: agentSchema }), "DELETE", `/api/agents/${encodeURIComponent(handle)}`);
   }
   setChannelAgent(channel: string, handle: string, present: boolean) {
-    return this.call<{ channel: Channel }>(present ? "PUT" : "DELETE", `/api/channels/${encodeURIComponent(channel)}/agents/${encodeURIComponent(handle)}`);
+    return this.call(z.object({ channel: channelSchema }), present ? "PUT" : "DELETE", `/api/channels/${encodeURIComponent(channel)}/agents/${encodeURIComponent(handle)}`);
   }
   pending() {
-    return this.call<{ invocations: Invocation[] }>("GET", "/api/invocations/pending");
+    return this.call(invocationsResult, "GET", "/api/invocations/pending");
   }
   invocations() {
-    return this.call<{ invocations: Invocation[] }>("GET", "/api/invocations");
+    return this.call(invocationsResult, "GET", "/api/invocations");
   }
   claim(id: string) {
-    return this.call<{ invocation: Invocation; claimed: boolean }>("POST", `/api/invocations/${id}/claim`);
+    return this.call(claimResult, "POST", `/api/invocations/${encodeURIComponent(id)}/claim`);
   }
   setStatus(id: string, status: InvocationStatus, error?: string | null) {
-    return this.call<{ invocation: Invocation }>("POST", `/api/invocations/${id}/status`, { status, error: error ?? null });
+    return this.call(z.object({ invocation: invocationSchema }), "POST", `/api/invocations/${encodeURIComponent(id)}/status`, { status, error: error ?? null });
   }
 }
 
+/** What the run lifecycle needs from the room; RoomClient implements it, tests wrap it. */
+export type RoomPort = Pick<RoomClient, "claim" | "setStatus" | "post" | "thread" | "download" | "invocations">;
+
+export type ReadyInfo = { me: Member; server: ServerInfo; last_event_id: number };
 export type ConnectionHandlers = {
   /** Last applied event id; replay starts after it. */
   cursor: () => number;
   onEvent: (e: RoomEvent) => void | Promise<void>;
   onInvocations: (items: Invocation[]) => void | Promise<void>;
   onPresence?: (online: string[]) => void;
-  onReady?: (info: { me: Member; server: ServerInfo; last_event_id: number }) => void;
+  /** Runs before replayed events are handled; may resync and move the cursor. */
+  onReady?: (info: ReadyInfo) => void | Promise<void>;
   /** The server could not replay everything; reload state from REST. */
   onReset?: () => void | Promise<void>;
   onStatus?: (s: ConnectionStatus) => void;
@@ -161,13 +169,23 @@ type WsLike = {
   onerror: ((ev: unknown) => void) | null;
 };
 
+const wsMessage = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("ready"), me: memberSchema, server: serverInfoSchema, last_event_id: z.number() }),
+  z.object({ type: z.literal("event"), event: z.unknown() }),
+  z.object({ type: z.literal("invocations"), invocations: z.array(invocationSchema) }),
+  z.object({ type: z.literal("presence"), online: z.array(z.string()) }),
+  z.object({ type: z.literal("reset"), reason: z.string().optional() }),
+  z.object({ type: z.literal("ping"), at: z.number().optional() }),
+  z.object({ type: z.literal("pong") }),
+]);
+
 export function wsUrl(httpUrl: string) {
   return `${httpUrl.replace(/\/+$/, "").replace(/^http/, "ws")}/api/ws`;
 }
 
 /**
  * Keeps one WebSocket open, re-authenticating with the last cursor after each
- * drop (backoff 1 s → 30 s). Events are handled strictly in order.
+ * drop (backoff 1 s → 30 s). Messages are handled strictly in order.
  */
 export class RoomConnection {
   private ws: WsLike | null = null;
@@ -193,8 +211,10 @@ export class RoomConnection {
   stop() {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    this.ws?.close(1000, "stop");
+    this.timer = null;
+    const ws = this.ws;
     this.ws = null;
+    ws?.close(1000, "stop");
     this.setStatus("stopped", null);
   }
 
@@ -229,26 +249,31 @@ export class RoomConnection {
     this.ws = ws;
     ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: this.token, since: this.h.cursor() }));
     ws.onmessage = (ev) => {
-      let msg: { type: string; [k: string]: unknown };
+      let raw: unknown;
       try {
-        msg = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer));
+        raw = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer));
       } catch {
         return;
       }
+      const parsed = wsMessage.safeParse(raw);
+      if (!parsed.success) return; // a newer server's message type
+      const msg = parsed.data;
       switch (msg.type) {
         case "ready":
           this.attempt = 0;
           this.setStatus("online", null);
-          this.h.onReady?.(msg as never);
+          this.enqueue(() => this.h.onReady?.(msg));
           break;
-        case "event":
-          this.enqueue(() => this.h.onEvent(msg.event as RoomEvent));
+        case "event": {
+          const e = parseEvent(msg.event);
+          if (e) this.enqueue(() => this.h.onEvent(e));
           break;
+        }
         case "invocations":
-          this.enqueue(() => this.h.onInvocations(msg.invocations as Invocation[]));
+          this.enqueue(() => this.h.onInvocations(msg.invocations));
           break;
         case "presence":
-          this.h.onPresence?.(msg.online as string[]);
+          this.h.onPresence?.(msg.online);
           break;
         case "reset":
           this.enqueue(() => this.h.onReset?.());
@@ -259,7 +284,7 @@ export class RoomConnection {
       if (this.ws !== ws) return;
       this.ws = null;
       if (ev.code === 4001) {
-        // unauthorized or revoked: retrying fast would only hammer the server
+        // unauthorized, revoked or rotated: retrying fast would only hammer the server
         this.retry(`server closed the connection: ${ev.reason || "unauthorized"}`, 60_000);
         return;
       }
