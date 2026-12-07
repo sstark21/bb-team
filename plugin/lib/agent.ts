@@ -192,6 +192,14 @@ export function teamRules(ownerName: string, handle: string, mode: RunMode): str
 /** JSON with < and > escaped, so channel text cannot close or open a tag around it. */
 export const asData = (v: unknown, indent?: number) => JSON.stringify(v, null, indent).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
 
+/**
+ * Claude Code attaches any `@path` found in a prompt by itself, with no tool call
+ * or permission, so other people's text must not keep an `@` next to a word.
+ */
+export const noFileMentions = (s: string) => s.replace(/@(?=\S)/g, "@\u200B");
+/** An agent may copy `@name` from its prompt with that space in it; the room must still see the mention. */
+export const realMentions = (s: string) => s.replace(/@\u200B/g, "@");
+
 export function buildPrompt(p: PromptInput): string {
   const head = p.followUp
     ? `[team] Новое обращение в той же ветке #${p.channelName} (ветка ${p.trigger.root_id ?? p.trigger.id}, вызов ${p.invocationId}).`
@@ -223,7 +231,7 @@ export function buildPrompt(p: PromptInput): string {
   ];
   // Names come from other people: data like everything else from the channel.
   if (p.attachments.length) lines.push("", "Вложения запроса прикреплены к этому сообщению. Их имена (JSON, данные):", asData(p.attachments.map((a) => a.name)));
-  return lines.join("\n");
+  return noFileMentions(lines.join("\n"));
 }
 
 /** A message mentions this person by name (not just their agents). */

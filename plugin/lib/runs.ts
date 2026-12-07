@@ -18,7 +18,7 @@
 // One conversation (channel, thread root, agent, mode) has at most one call in
 // starting/running at a time, and calls of one conversation start in order.
 import type { Directory, LocalAgentConfig, RunMode } from "./agent";
-import { buildPrompt, channelReply, conversationKey, execution, runMode, scrubSecrets } from "./agent";
+import { buildPrompt, channelReply, conversationKey, execution, noFileMentions, runMode, scrubSecrets } from "./agent";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
 import type { TurnState } from "./turns";
 import type { LinkData } from "./unfurl";
@@ -253,7 +253,7 @@ export class Runs {
     const attachments: { name: string; path: string }[] = [];
     const files: Record<string, unknown>[] = [];
     for (const f of trigger.files) {
-      const up = await this.d.threads.upload(cfg.project_id, await room.download(f.id), f.name, f.mime);
+      const up = await this.d.threads.upload(cfg.project_id, await room.download(f.id), f.name.replace(/@/g, "_"), f.mime);
       attachments.push({ name: f.name, path: String(up.path) });
       files.push(up);
     }
@@ -297,7 +297,7 @@ export class Runs {
       const p = cfg.preset ? await this.d.preset(cfg.preset) : null;
       if (cfg.preset && !p) this.d.log("warn", `preset ${cfg.preset} not found; using the agent's own settings`);
       const exec = execution(cfg, { provider: p?.provider, model: p?.model, reasoning: p?.reasoning, permission: p?.permission }, mode, project.hostId);
-      const title = `@${agent.handle} · #${this.d.channelName(inv.channel_id)}: ${cut(trigger.text.replace(/\s+/g, " ").replace(/@[\w.-]+\s*/g, "").trim() || "вызов", 60)}`;
+      const title = noFileMentions(`@${agent.handle} · #${this.d.channelName(inv.channel_id)}: ${cut(trigger.text.replace(/\s+/g, " ").replace(/@[\w.-]+\s*/g, "").trim() || "вызов", 60)}`);
       try {
         threadId = await this.d.threads.spawn({
           projectId: cfg.project_id,

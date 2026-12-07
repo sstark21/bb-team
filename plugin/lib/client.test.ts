@@ -96,3 +96,10 @@ test("WebSocket: live events, catch-up after a drop, queued invocations on recon
   await expect(kot.me()).rejects.toThrow("unauthorized");
   kotConn.stop();
 });
+
+// An agent may copy `@name` out of its prompt together with the zero-width space after `@`.
+test("a mention copied from a prompt is still a mention", async () => {
+  const r = await new RoomClient(srv.url, room.addMember("petya").token).post({ channel: "general", text: "готово, @\u200Bvasya" });
+  expect(r.message.text).toBe("готово, @vasya");
+  expect(r.message.mentions).toContain("vasya");
+});

@@ -2,6 +2,7 @@
 // Runs in bb's plugin server (Node) and in Bun (tests, the e2e second member).
 // Everything that comes from the server is parsed with the protocol schemas.
 import { z } from "zod";
+import { realMentions } from "./agent";
 import {
   agentSchema,
   channelSchema,
@@ -105,7 +106,8 @@ export class RoomClient {
     return this.call(threadResult, "GET", `/api/threads/${rootId}`);
   }
   post(input: PostInput) {
-    return this.call(postResultSchema, "POST", "/api/messages", input);
+    // every message of this plugin leaves through here: answers, notes, the CLI and the page
+    return this.call(postResultSchema, "POST", "/api/messages", input.text ? { ...input, text: realMentions(input.text) } : input);
   }
   upload(bytes: Uint8Array, name: string, mime: string) {
     return this.call(z.object({ file: fileMetaSchema }), "POST", "/api/files", undefined, { bytes, name, mime });
