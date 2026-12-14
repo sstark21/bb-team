@@ -231,7 +231,7 @@ export const asData = (v: unknown, indent?: number) => JSON.stringify(v, null, i
  * Claude Code attaches any `@path` found in a prompt by itself, with no tool call
  * or permission, so other people's text must not keep an `@` next to a word.
  */
-export const noFileMentions = (s: string) => s.replace(/@(?=\S)/g, "@\u200B");
+export const noFileMentions = (s: string) => s.replace(/@(?=[^\s\u200B])/g, "@\u200B");
 /** An agent may copy `@name` from its prompt with that space in it; the room must still see the mention. */
 export const realMentions = (s: string) => s.replace(/@\u200B/g, "@");
 

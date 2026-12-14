@@ -18,7 +18,7 @@
 // One conversation (channel, thread root, agent, mode) has at most one call in
 // starting/running at a time, and calls of one conversation start in order.
 import type { Directory, LocalAgentConfig, RunMode } from "./agent";
-import { buildPrompt, channelReply, conversationKey, execution, extraProjects, namedRepo, noFileMentions, repoOfKey, repoSlug, runMode, scrubSecrets } from "./agent";
+import { buildPrompt, channelReply, conversationKey, execution, extraProjects, GUEST_PROVIDER, namedRepo, noFileMentions, repoOfKey, repoSlug, runMode, scrubSecrets } from "./agent";
 import type { GuestCopies } from "./guest";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
 import type { TurnState } from "./turns";
@@ -66,7 +66,9 @@ export type ConvRow = { key: string; thread_id: string; mode: RunMode; channel_i
 export type ThreadsPort = {
   spawn(args: { projectId: string; exec: ReturnType<typeof execution>; input: unknown[]; title: string; metadata: Record<string, unknown> }): Promise<string>;
   /** Queue a turn; never steer a turn that is already running. */
-  send(threadId: string, input: unknown[]): Promise<void>;
+  send(threadId: string, input: unknown[], permissionMode?: "accept-edits"): Promise<void>;
+  /** The provider the thread runs on, or null if the thread cannot be read. */
+  provider(threadId: string): Promise<string | null>;
   /** The thread exists and is not archived. */
   alive(threadId: string): Promise<boolean>;
   status(threadId: string): Promise<string | null>;
@@ -295,6 +297,8 @@ export class Runs {
     if (threadId && !(await this.d.threads.alive(threadId))) threadId = null; // archived or deleted: start over
     // a guest thread without a guarded copy (started before the guard) is never continued
     if (threadId && mode === "guest" && !this.d.guests.ready(key)) threadId = null;
+    // nor one the owner switched to another provider: the guard is a claude-code hook
+    if (threadId && mode === "guest" && (await this.d.threads.provider(threadId)) !== GUEST_PROVIDER) threadId = null;
 
     let project: Awaited<ReturnType<ThreadsPort["projectHost"]>> | null = null;
     let guestPath: string | null = null;
@@ -377,7 +381,7 @@ export class Runs {
       // thread for this call's request after this point instead of guessing.
       const afterSeq = await this.d.threads.lastSeq(threadId);
       this.set(inv.id, { status: "starting", thread_id: threadId, after_seq: afterSeq });
-      await this.d.threads.send(threadId, input);
+      await this.d.threads.send(threadId, input, mode === "guest" ? "accept-edits" : undefined);
       this.d.db.prepare(`UPDATE conversations SET seen_up_to = ?, updated_at = ? WHERE key = ?`).run(seen, this.now(), key);
     } else {
       this.set(inv.id, { status: "starting", thread_id: null, after_seq: 0 });

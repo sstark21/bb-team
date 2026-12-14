@@ -354,9 +354,16 @@ export default function teamPlugin(bb: BbPluginApi) {
       const t = await bb.sdk.threads.spawn({ projectId, ...exec, input: input as SpawnInput, title, pluginMetadata: metadata as Meta });
       return t.id;
     },
-    async send(threadId, input) {
+    async provider(threadId) {
+      try {
+        return ((await bb.sdk.threads.get({ threadId })) as { providerId?: string }).providerId ?? null;
+      } catch {
+        return null;
+      }
+    },
+    async send(threadId, input, permissionMode) {
       // queue behind a running turn (the owner's, say); never steer it, or the answer would mix both
-      await bb.sdk.threads.send({ threadId, mode: "queue-if-active", input: input as Parameters<typeof bb.sdk.threads.send>[0]["input"] });
+      await bb.sdk.threads.send({ threadId, mode: "queue-if-active", input: input as Parameters<typeof bb.sdk.threads.send>[0]["input"], ...(permissionMode ? { permissionMode } : {}) });
     },
     async alive(threadId) {
       const [t] = await bb.sdk.threads.list({ threadIds: [threadId] });

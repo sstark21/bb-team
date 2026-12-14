@@ -40,8 +40,12 @@ function inside(workspace, p) {
 }
 
 // Files that change what runs or gets loaded on the next turn (hooks, MCP servers,
-// git config, instruction files whose @imports are read without a tool call).
-const PROTECTED = /(^|\/)(\.git|\.claude|\.mcp\.json|\.bb|\.bb-env-setup\.sh|CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md)(\/|$)/i;
+// git config, instruction files whose @imports are read without a tool call):
+// every hidden file or folder, and the instruction files. Names are compared the
+// way macOS compares them, by full case folding: `.mcp.j\u017Fon` is `.mcp.json`
+// on disk, and a plain case-insensitive regex does not see that.
+const fold = (s) => s.normalize("NFC").toUpperCase().toLowerCase();
+const PROTECTED = /(^|\/)(\.[^/]*|claude\.md|claude\.local\.md|agents\.md)(\/|$)/;
 // Glob and Grep patterns that leave their base folder.
 const escapes = (s) => typeof s === "string" && (path.isAbsolute(s) || s.startsWith("~") || /(^|[/{,])\.\.($|[/},])/.test(s));
 
@@ -58,7 +62,7 @@ function verdict(workspace, tool, input) {
   if (tool === "Edit" || tool === "Write" || tool === "MultiEdit" || tool === "NotebookEdit") {
     const rel = inside(workspace, input.file_path ?? input.notebook_path);
     if (rel === null) return outside;
-    return PROTECTED.test(rel) ? "служебные файлы рабочей копии (.git, .claude, .mcp.json) в гостевом вызове не меняются" : null;
+    return PROTECTED.test(fold(rel)) ? "скрытые и служебные файлы (.git, .claude, .mcp.json, CLAUDE.md) в гостевом вызове не меняются" : null;
   }
   if (tool === "Glob" || tool === "Grep") {
     if (input.path !== undefined && inside(workspace, input.path) === null) return outside;

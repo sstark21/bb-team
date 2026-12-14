@@ -72,6 +72,10 @@ class FakeBb implements ThreadsPort {
     if (this.hangSpawn === "after") return new Promise<string>(() => {});
     return id;
   }
+  providers = new Map<string, string>();
+  async provider(threadId: string) {
+    return this.providers.get(threadId) ?? "claude-code";
+  }
   async send(threadId: string, input: unknown[]) {
     if (this.hangSend === "before") return new Promise<void>(() => {});
     await Bun.sleep(this.sendDelay);

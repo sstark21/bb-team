@@ -127,7 +127,7 @@ export function AgentsPanel({ data, rpc, onClose }: { data: TeamState; rpc: Rpc;
                 <input type="checkbox" className="mt-1" checked={form.policy === "all"} onChange={(e) => setForm({ ...form, policy: e.target.checked ? "all" : "owner" })} />
                 <span>
                   Открыть для команды: вызывать могут все в канале
-                  <span className="block text-xs text-muted-foreground">Без галки агент отвечает только вам. Вызов коллеги идёт в отдельном клоне репозитория: без команд и веба, читать и править можно только файлы клона.</span>
+                  <span className="block text-xs text-muted-foreground">Без галки агент отвечает только вам. Вызов коллеги идёт в отдельном клоне репозитория: без команд и веба, читать и править можно только файлы клона. Гость видит ваши глобальные инструкции (CLAUDE.md, AGENTS.md).</span>
                 </span>
               </label>
             </div>
