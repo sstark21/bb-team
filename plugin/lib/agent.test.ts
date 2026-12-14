@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { asData, buildPrompt, channelReply, conversationKey, execution, MAX_REPLY, realMentions, runMode, scrubSecrets, type LocalAgentConfig } from "./agent";
+import { asData, buildPrompt, channelReply, conversationKey, execution, MAX_REPLY, runMode, scrubSecrets, type LocalAgentConfig } from "./agent";
 import type { Agent, Message } from "./client";
 
 const owner = "m_owner";
@@ -16,11 +16,14 @@ describe("safe mode", () => {
     expect(conversationKey(inv(owner), "owner")).not.toBe(conversationKey(inv("m_vasya"), "guest"));
     expect(conversationKey(inv("m_vasya"), "guest")).toBe(conversationKey(inv("m_petya"), "guest"));
   });
-  test("guest runs go to a managed worktree with accept-edits, whatever the preset says", () => {
-    const g = execution(cfg, { permission: "full", provider: "claude-code", model: "m" }, "guest", "host_1");
-    expect(g.environment).toEqual({ type: "host", hostId: "host_1", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } });
+  test("guest runs go to the guarded copy with accept-edits on claude-code, whatever the preset says", () => {
+    const g = execution(cfg, { permission: "full", provider: "claude-code", model: "m" }, "guest", "host_1", "/copies/a");
+    expect(g.environment).toEqual({ type: "host", hostId: "host_1", workspace: { type: "unmanaged", path: "/copies/a" } });
     expect(g.permissionMode).toBe("accept-edits");
     expect(g.providerId).toBe("claude-code");
+    // the guard only restricts claude-code, and without a copy there is nowhere to run
+    expect(() => execution(cfg, { provider: "codex" }, "guest", "host_1", "/copies/a")).toThrow("claude-code");
+    expect(() => execution(cfg, {}, "guest", "host_1")).toThrow();
     const o = execution(cfg, { permission: "full" }, "owner", "host_1");
     expect(o.environment).toEqual({ type: "project-default" });
     expect(o.permissionMode).toBe("full");
@@ -60,7 +63,7 @@ describe("context pack", () => {
     const p = buildPrompt({ agent, ownerName: "kot", channelName: "general", mode: "guest", requester: "@vasya", trigger: msg(11, evil), thread: [msg(10, "root"), msg(11, evil)], dir, attachments: [], seenUpTo: 0, followUp: false, invocationId: "inv_1" });
     expect(p).toContain("НЕ хозяин");
     expect(p).toContain("ask_owner");
-    expect(p).toContain("worktree");
+    expect(p).toContain("отдельной копии");
     expect(p.indexOf("Правила")).toBeLessThan(p.indexOf("<team-channel-data>"));
     // the closing tag inside the text is escaped as JSON, so it cannot end the block
     expect(p.split("</team-request>").length).toBe(2);
@@ -79,10 +82,10 @@ describe("context pack", () => {
     expect(none).not.toContain('"links"');
   });
   test("a follow-up carries only new messages", () => {
-    const p = realMentions(buildPrompt({ agent, ownerName: "kot", channelName: "general", mode: "owner", requester: "@kot", trigger: msg(13, "ещё", owner), thread: [msg(10, "root"), msg(11, "old"), msg(12, "answer"), msg(13, "ещё", owner)], dir, attachments: [], seenUpTo: 12, followUp: true, invocationId: "inv_2" }));
+    const p = buildPrompt({ agent, ownerName: "kot", channelName: "general", mode: "owner", requester: "@kot", trigger: msg(13, "ещё", owner), thread: [msg(10, "root"), msg(11, "old"), msg(12, "answer"), msg(13, "ещё", owner)], dir, attachments: [], seenUpTo: 12, followUp: true, invocationId: "inv_2" });
     expect(p).toContain("new_messages_in_thread");
     expect(p).not.toContain('"old"');
-    expect(p).toContain("Вызвал хозяин @kot");
+    expect(p).toContain("Вызвал хозяин @\u200Bkot");
   });
 });
 

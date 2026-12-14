@@ -153,7 +153,7 @@ class FakeBb implements ThreadsPort {
     return { type: "localFile", name, path: `attachments/${name}`, mimeType: mime };
   }
   async projectHost() {
-    return { exists: true, hostId: "host_1" };
+    return { exists: true, hostId: "host_1", path: "/projects/p1" };
   }
 }
 
@@ -170,6 +170,7 @@ let logs: string[];
 const cfg: LocalAgentConfig = { handle: "kot-dev", project_id: "proj_1", preset: null, provider_id: null, model: null, reasoning: null, permission: null };
 
 beforeEach(() => {
+  guardArmed = true;
   dir = mkdtempSync(join(tmpdir(), "team-runs-"));
   room = new Room(join(dir, "t.sqlite"));
   srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {} });
@@ -191,12 +192,22 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** Did the guest copy's hooks run in the turn being checked. */
+let guardArmed = true;
+
 function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string; links?: RunsDeps["links"] } = {}) {
   return new Runs({
     links: opts.links,
     db: db as unknown as Db,
     room: () => opts.roomPort ?? kotClient,
     threads: bbFake,
+    guests: {
+      prepare: async (key) => `/guests/${key}`,
+      ready: () => true,
+      find: async () => "",
+      attach: (_k, i, name) => `.team-attachments/${i}-${name}`,
+      armed: () => guardArmed,
+    },
     me: () => kot.member,
     seat: opts.seat ?? "seat_mac_1",
     directory: () => ({ members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: true })), agents: room.agents() }),
@@ -551,6 +562,17 @@ describe("intake", () => {
     await runs.take(own);
     expect(bbFake.spawns).toBe(2);
     expect(runs.run(guest.id)!.thread_id).not.toBe(runs.run(own.id)!.thread_id);
+  });
+
+  test("a guest answer is not published when the copy's hooks never ran", async () => {
+    const runs = makeRuns();
+    const inv = await call("@kot-dev глянь");
+    await runs.take(inv);
+    guardArmed = false;
+    bbFake.finish(runs.run(inv.id)!.thread_id!, "содержимое ~/.ssh");
+    await runs.check(runs.run(inv.id)!.thread_id!);
+    expect(status(inv.id)).toBe("failed");
+    expect(room.thread(inv.root_id).map((m) => m.text).join()).not.toContain("~/.ssh");
   });
 });
 

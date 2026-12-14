@@ -19,6 +19,7 @@
 // starting/running at a time, and calls of one conversation start in order.
 import type { Directory, LocalAgentConfig, RunMode } from "./agent";
 import { buildPrompt, channelReply, conversationKey, execution, noFileMentions, runMode, scrubSecrets } from "./agent";
+import type { GuestCopies } from "./guest";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
 import type { TurnState } from "./turns";
 import type { LinkData } from "./unfurl";
@@ -84,7 +85,8 @@ export type ThreadsPort = {
   /** A team thread of this project spawned for this invocation (after a crash mid-spawn). */
   findSpawned(projectId: string, invocationId: string): Promise<string | null>;
   upload(projectId: string, bytes: Uint8Array, name: string, mime: string): Promise<Record<string, unknown>>;
-  projectHost(projectId: string): Promise<{ exists: boolean; hostId: string | null }>;
+  /** `path` is the project's checkout when it is on this machine, else null. */
+  projectHost(projectId: string): Promise<{ exists: boolean; hostId: string | null; path: string | null }>;
 };
 
 export type RetryDecision = { kind: "retry"; sendAt: number } | { kind: "decline"; reason: string };
@@ -95,6 +97,8 @@ export type RunsDeps = {
   db: Db;
   room: () => RoomPort | null;
   threads: ThreadsPort;
+  /** Working copies of calls not from the owner (lib/guest.ts). */
+  guests: GuestCopies;
   me: () => Member | null;
   /** This bb install; the room remembers which seat took a call. */
   seat: string;
@@ -242,6 +246,23 @@ export class Runs {
     const conv = this.conversation(key);
     let threadId = conv?.thread_id ?? null;
     if (threadId && !(await this.d.threads.alive(threadId))) threadId = null; // archived or deleted: start over
+    // a guest thread without a guarded copy (started before the guard) is never continued
+    if (threadId && mode === "guest" && !this.d.guests.ready(key)) threadId = null;
+
+    let project: Awaited<ReturnType<ThreadsPort["projectHost"]>> | null = null;
+    let guestPath: string | null = null;
+    if (!threadId || mode === "guest") {
+      project = await this.d.threads.projectHost(cfg.project_id);
+      if (!project.exists) throw new Error(`проект ${cfg.project_id} не найден в bb хозяина`);
+    }
+    if (mode === "guest") {
+      if (!project!.path) throw new Error("вызовы не от хозяина работают только с проектом на этой машине");
+      try {
+        guestPath = await this.d.guests.prepare(key, project!.path);
+      } catch (e) {
+        throw new Error(`не удалось создать отдельную рабочую копию для вызова не от хозяина (${errText(e)}). Проект агента должен быть git-репозиторием.`);
+      }
+    }
 
     const { messages } = await room.thread(inv.root_id);
     messages.forEach((m) => this.d.saw?.(m));
@@ -252,10 +273,12 @@ export class Runs {
 
     const attachments: { name: string; path: string }[] = [];
     const files: Record<string, unknown>[] = [];
-    for (const f of trigger.files) {
-      const up = await this.d.threads.upload(cfg.project_id, await room.download(f.id), f.name.replace(/@/g, "_"), f.mime);
-      attachments.push({ name: f.name, path: String(up.path) });
-      files.push(up);
+    for (const [i, f] of trigger.files.entries()) {
+      const bytes = await room.download(f.id);
+      const up = await this.d.threads.upload(cfg.project_id, bytes, f.name.replace(/@/g, "_"), f.mime);
+      attachments.push({ name: f.name, path: mode === "guest" ? this.d.guests.attach(key, i, f.name, bytes) : String(up.path) });
+      // bb's own copy is outside a guest's reach: a guest gets only images this way (they are inlined)
+      if (mode !== "guest" || up.type === "localImage") files.push(up);
     }
     const seenBefore = threadId ? (conv?.seen_up_to ?? 0) : 0;
     let links: LinkData[] = [];
@@ -292,24 +315,17 @@ export class Runs {
       this.d.db.prepare(`UPDATE conversations SET seen_up_to = ?, updated_at = ? WHERE key = ?`).run(seen, this.now(), key);
     } else {
       this.set(inv.id, { status: "starting", thread_id: null, after_seq: 0 });
-      const project = await this.d.threads.projectHost(cfg.project_id);
-      if (!project.exists) throw new Error(`проект ${cfg.project_id} не найден в bb хозяина`);
       const p = cfg.preset ? await this.d.preset(cfg.preset) : null;
       if (cfg.preset && !p) this.d.log("warn", `preset ${cfg.preset} not found; using the agent's own settings`);
-      const exec = execution(cfg, { provider: p?.provider, model: p?.model, reasoning: p?.reasoning, permission: p?.permission }, mode, project.hostId);
+      const exec = execution(cfg, { provider: p?.provider, model: p?.model, reasoning: p?.reasoning, permission: p?.permission }, mode, project!.hostId, guestPath);
       const title = noFileMentions(`@${agent.handle} · #${this.d.channelName(inv.channel_id)}: ${cut(trigger.text.replace(/\s+/g, " ").replace(/@[\w.-]+\s*/g, "").trim() || "вызов", 60)}`);
-      try {
-        threadId = await this.d.threads.spawn({
-          projectId: cfg.project_id,
-          exec,
-          input,
-          title,
-          metadata: { team: { key, mode, agent: agent.handle, channel: this.d.channelName(inv.channel_id), root_id: inv.root_id, invocation: inv.id } },
-        });
-      } catch (e) {
-        if (mode === "guest") throw new Error(`не удалось создать отдельную рабочую копию для вызова не от хозяина (${errText(e)}). Проект агента должен быть git-репозиторием.`);
-        throw e;
-      }
+      threadId = await this.d.threads.spawn({
+        projectId: cfg.project_id,
+        exec,
+        input,
+        title,
+        metadata: { team: { key, mode, agent: agent.handle, channel: this.d.channelName(inv.channel_id), root_id: inv.root_id, invocation: inv.id } },
+      });
       this.recordConversation(key, threadId, mode, inv, seen);
     }
     if (!this.set(inv.id, { status: "running", thread_id: threadId }, "starting")) {
@@ -377,7 +393,9 @@ export class Runs {
       };
       const turn = await this.d.threads.turn(threadId, inv.id, r.after_seq);
       if (turn.state === "done") {
-        await close("done", turn.text ?? "");
+        // the guard's marker is missing: the copy's hooks never ran, so nothing restricted this turn
+        if (runMode(inv) === "guest" && !this.d.guests.armed(r.conv_key)) await close("failed", "защита рабочей копии не включилась, поэтому ответ не опубликован. Хозяину: проверьте тред агента.");
+        else await close("done", turn.text ?? "");
         continue;
       }
       if (turn.state === "mixed") {

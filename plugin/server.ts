@@ -14,14 +14,16 @@
 // Config: ~/.bb/plugins/team/team.env with TEAM_URL and TEAM_TOKEN (0600,
 // filled through `bb secret request`, the same way as the hub plugin).
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { defineRpcContract, experimental_PluginRpcRefusal as Refusal, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { fileURLToPath } from "node:url";
 import pkg from "./package.json";
 import { authorName, mentionsMember, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
 import { teamCli } from "./lib/cli";
+import { guestCopies } from "./lib/guest";
 import {
   agentSchema,
   channelSchema,
@@ -56,6 +58,15 @@ import { linkData, pageCard, Unfurler, type GithubAuth, type PageCard } from "./
 export const PLUGIN_VERSION: string = pkg.version;
 export const TEAM_DIR = join(homedir(), ".bb", "plugins", "team");
 export const ENV_FILE = process.env.TEAM_ENV_FILE || join(TEAM_DIR, "team.env");
+
+/** guard/guard.cjs of this plugin, next to server.ts or one level above dist/server.js. */
+function guardSource(): string {
+  for (const rel of ["./guard/guard.cjs", "../guard/guard.cjs"]) {
+    const file = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(file)) return readFileSync(file, "utf8");
+  }
+  throw new Error("guard/guard.cjs не найден в плагине");
+}
 
 // ------------------------------------------------------------------ page contract
 
@@ -375,9 +386,10 @@ export default function teamPlugin(bb: BbPluginApi) {
       try {
         const p = await bb.sdk.projects.get({ projectId });
         const source = p.sources.find((s) => s.isDefault) ?? p.sources[0];
-        return { exists: true, hostId: source?.hostId ?? null };
+        const path = source && "path" in source && typeof source.path === "string" && existsSync(source.path) ? source.path : null;
+        return { exists: true, hostId: source?.hostId ?? null, path };
       } catch {
-        return { exists: false, hostId: null };
+        return { exists: false, hostId: null, path: null };
       }
     },
   };
@@ -424,6 +436,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     return Object.fromEntries([...unfurler.cached(refs)].map(([k, c]) => [k, pageCard(c)]));
   }
 
+  const guests = guestCopies(join(TEAM_DIR, "guests"), guardSource);
   const runs = new Runs({
     links: async (messages, mode) => {
       const keys = linearKeys();
@@ -436,6 +449,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     db,
     room: () => client,
     threads,
+    guests,
     me: () => snap.me,
     seat,
     directory: dir,
@@ -555,10 +569,28 @@ export default function teamPlugin(bb: BbPluginApi) {
       const run = runs.activeOn(threadId);
       const agent = conv ? agentById(conv.agent_id) : null;
       if (!conv || !run || !agent || !client) return { content: [{ type: "text", text: "This thread is not answering a team chat call right now." }], isError: true };
+      if (conv.mode === "guest" && !guests.armed(conv.key)) return { content: [{ type: "text", text: "The guest guard is not active in this thread: nothing is posted." }], isError: true };
       const r = await client.post({ channel: conv.channel_id, root_id: conv.root_id, as_agent: agent.handle, invocation_id: run.invocation_id, text: scrubSecrets(text) });
       upsertMessage(r.message);
       changed();
       return `posted message ${r.message.id}`;
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "team_find",
+    description: "Search the repository copy of a team chat guest call: lines matching `pattern` (extended regex), or the file list when `pattern` is omitted.",
+    instructions: "In a guest call there is no shell: use team_find to list and search files, then Read them.",
+    presentation: { label: { pending: "Ищу в копии репозитория", completed: "Поискал в копии репозитория" } },
+    parameters: z.object({ pattern: z.string().max(500).optional(), path: z.string().max(500).optional().describe("folder, file or glob inside the repository") }),
+    async execute({ pattern, path }, { threadId }) {
+      const conv = runs.conversationOfThread(threadId);
+      if (conv?.mode !== "guest") return { content: [{ type: "text", text: "team_find works only in a guest call of the team chat." }], isError: true };
+      try {
+        return await guests.find(conv.key, pattern, path);
+      } catch (e) {
+        return { content: [{ type: "text", text: `search failed: ${e instanceof Error ? e.message.slice(0, 500) : String(e)}` }], isError: true };
+      }
     },
   });
 
@@ -569,7 +601,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     const conv = runs.conversationOfThread(ctx.thread.id);
     const mode: RunMode = conv?.mode === "owner" ? "owner" : "guest";
     const handle = conv ? (agentById(conv.agent_id)?.handle ?? "agent") : typeof team.agent === "string" && /^[a-z0-9_.-]+$/.test(team.agent) ? team.agent : "agent";
-    return { tools: ["team_post"], skills: ["team"], instructions: teamRules(snap.me?.name ?? "хозяин", handle, mode) };
+    return { tools: mode === "guest" ? ["team_post", "team_find"] : ["team_post"], skills: ["team"], instructions: teamRules(snap.me?.name ?? "хозяин", handle, mode) };
   });
 
   /** A thread started by this plugin, or a sub-thread of one. */
