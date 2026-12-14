@@ -45,23 +45,35 @@ async function defaultBranch(source: string): Promise<string | null> {
 const fold = (s: string) => s.normalize("NFC").toUpperCase().toLowerCase();
 /** Project configuration Claude Code runs or obeys by itself: hooks, settings, MCP servers. */
 const CONFIG_NAMES = new Set([".claude", ".mcp.json"]);
-const INSTRUCTION_NAMES = new Set(["claude.md", "claude.local.md"]);
+const INSTRUCTION_NAMES = new Set(["claude.md", "claude.local.md", "agents.md"]);
 
 /**
  * Take out of the copy what the committed repository could run or load without a
  * tool call, past the guard: `.claude/` and `.mcp.json` (any letter case),
- * symlinks leaving the copy, and `@imports` in CLAUDE.md files. The paths are
+ * symlinks leaving the copy, and `@imports` in CLAUDE.md and AGENTS.md files. The paths are
  * marked skip-worktree, so the guest's diff does not delete them for the owner.
  */
 async function sanitize(dir: string): Promise<void> {
   for (const name of readdirSync(dir)) if (CONFIG_NAMES.has(fold(name))) rmSync(join(dir, name), { recursive: true, force: true });
   const root = realpathSync(dir);
   const skip: string[] = [];
-  for (const entry of (await git(dir, "ls-files", "-z", "-s")).split("\0").filter(Boolean)) {
-    const path = entry.slice(entry.indexOf("\t") + 1);
+  const entries = (await git(dir, "ls-files", "-z", "-s")).split("\0").filter(Boolean);
+  const paths = entries.map((e) => e.slice(e.indexOf("\t") + 1));
+  const tracked = new Set(paths);
+  const neutralize = (path: string) => {
+    const file = join(dir, path);
+    if (!tracked.has(path) || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    const text = readFileSync(file, "utf8");
+    if (noFileMentions(text) === text) return;
+    writeFileSync(file, noFileMentions(text));
+    skip.push(path);
+  };
+  for (const [i, entry] of entries.entries()) {
+    const path = paths[i]!;
     const parts = path.split("/");
     const config = parts.findIndex((p) => CONFIG_NAMES.has(fold(p)));
     const file = join(dir, path);
+    const instructions = INSTRUCTION_NAMES.has(fold(parts.at(-1)!));
     if (config >= 0) {
       rmSync(join(dir, ...parts.slice(0, config + 1)), { recursive: true, force: true });
       skip.push(path);
@@ -73,14 +85,8 @@ async function sanitize(dir: string): Promise<void> {
       if (target === null || !target.startsWith(root + sep)) {
         rmSync(file, { force: true });
         skip.push(path);
-      }
-    } else if (INSTRUCTION_NAMES.has(fold(parts.at(-1)!)) && lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
-      const text = readFileSync(file, "utf8");
-      if (noFileMentions(text) !== text) {
-        writeFileSync(file, noFileMentions(text));
-        skip.push(path);
-      }
-    }
+      } else if (instructions) neutralize(target.slice(root.length + 1));
+    } else if (instructions) neutralize(path);
   }
   if (!skip.length) return;
   await new Promise<void>((ok, fail) => {

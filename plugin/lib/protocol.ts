@@ -64,6 +64,8 @@ export const invocationSchema = z.object({
   error: z.string().nullable(),
   /** Which seat (one bb install) took the call; only that seat may close it as lost. */
   claimed_by: z.string().nullable().optional(),
+  /** 1 for «give the thread to my agent»: the call gets the files of the whole thread. */
+  assigned: z.number().nullable().optional(),
   created_at: z.number(),
   updated_at: z.number(),
 });

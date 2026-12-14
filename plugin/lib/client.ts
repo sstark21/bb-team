@@ -1,6 +1,7 @@
 // Room client: REST calls and a self-healing WebSocket with cursor catch-up.
 // Runs in bb's plugin server (Node) and in Bun (tests, the e2e second member).
 // Everything that comes from the server is parsed with the protocol schemas.
+import pkg from "../package.json";
 import { z } from "zod";
 import { realMentions } from "./agent";
 import {
@@ -157,7 +158,7 @@ export class RoomClient {
   }
   /** `seat` identifies this bb install: a repeated claim by the same seat succeeds again. */
   claim(id: string, seat?: string) {
-    return this.call(claimResult, "POST", `/api/invocations/${encodeURIComponent(id)}/claim`, seat ? { seat } : {});
+    return this.call(claimResult, "POST", `/api/invocations/${encodeURIComponent(id)}/claim`, { seat, version: pkg.version });
   }
   setStatus(id: string, status: InvocationStatus, error?: string | null) {
     return this.call(z.object({ invocation: invocationSchema }), "POST", `/api/invocations/${encodeURIComponent(id)}/status`, { status, error: error ?? null });

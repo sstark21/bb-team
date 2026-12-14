@@ -10,6 +10,7 @@ let room: Room;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "team-room-"));
   room = new Room(join(dir, "t.sqlite"));
+  room.guestCalls = true;
 });
 afterEach(() => {
   room.close();
@@ -101,8 +102,8 @@ describe("invocations", () => {
   test("claim is single-winner and idempotent", () => {
     const { kot, vasya } = setup();
     const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
-    expect(room.claimInvocation(kot.member, inv.id).claimed).toBe(true);
-    expect(room.claimInvocation(kot.member, inv.id).claimed).toBe(false);
+    expect(room.claimInvocation(kot.member, inv.id, null, "0.6.0").claimed).toBe(true);
+    expect(room.claimInvocation(kot.member, inv.id, null, "0.6.0").claimed).toBe(false);
     expect(room.pendingFor(kot.member)).toHaveLength(0);
   });
 

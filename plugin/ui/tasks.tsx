@@ -41,7 +41,7 @@ export function AssignButton({ rpc, messageId, agents, primary }: { rpc: Rpc; me
   return (
     <span className="inline-flex items-baseline gap-2">
       {agents.length === 1 ? (
-        <button type="button" disabled={busy} className={cls} title={`@${agents[0]} получит всю ветку с файлами и работает с вашими правами`} onClick={() => give(agents[0]!)}>
+        <button type="button" disabled={busy} className={cls} title={`@${agents[0]} получит всю ветку, включая чужие сообщения и файлы, и будет работать с вашими правами`} onClick={() => give(agents[0]!)}>
           Отдать моему агенту
         </button>
       ) : (

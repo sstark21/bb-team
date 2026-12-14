@@ -36,6 +36,8 @@ export type RoomEvent = RawRoomEvent;
 export const SERVER_VERSION = "0.6.0";
 /** 0.6: guest calls run behind the guard of 0.6; older plugins run them in a worktree without it. */
 export const MIN_PLUGIN_VERSION = "0.6.0";
+/** Older plugins run calls not from the owner without the guard (lib/guest.ts). */
+export const MIN_GUEST_PLUGIN_VERSION = "0.6.0";
 /** Invocations of one agent per hour by people other than its owner. */
 export const GUEST_CALLS_PER_HOUR = 20;
 /** Invocations of one agent per hour by its owner: stops loops even if a guard is bypassed. */
@@ -90,6 +92,7 @@ const ADDED_COLUMNS: [table: string, column: string, ddl: string][] = [
   ["messages", "final", "ALTER TABLE messages ADD COLUMN final INTEGER NOT NULL DEFAULT 0"],
   ["members", "token_gen", "ALTER TABLE members ADD COLUMN token_gen INTEGER NOT NULL DEFAULT 1"],
   ["invocations", "claimed_by", "ALTER TABLE invocations ADD COLUMN claimed_by TEXT"],
+  ["invocations", "assigned", "ALTER TABLE invocations ADD COLUMN assigned INTEGER NOT NULL DEFAULT 0"],
   ["messages", "meta", "ALTER TABLE messages ADD COLUMN meta TEXT"],
 ];
 const AFTER_COLUMNS = [
@@ -135,7 +138,7 @@ export class Room {
   }
   now: () => number = () => Date.now();
   /** Whether anyone but the owner may call an agent (TEAM_GUEST_CALLS of the server). */
-  guestCalls = true;
+  guestCalls = false;
 
   constructor(path: string) {
     this.db = new Database(path, { create: true, strict: true });
@@ -389,6 +392,8 @@ export class Room {
   postMessage(
     caller: Member,
     input: { channel: string; text: string; root_id?: number | null; file_ids?: string[]; as_agent?: string | null; invocation_id?: string | null; final?: boolean },
+    // set by the room itself, never taken from a request
+    opts: { assigned?: boolean } = {},
   ): { message: Message; invocations: Invocation[]; skipped: Skip[]; duplicate?: boolean } {
     const ch = this.channelByName(input.channel) ?? this.channel(input.channel);
     if (!ch) throw new RoomError(404, `no channel ${input.channel}`);
@@ -443,7 +448,7 @@ export class Room {
         skipped.push({ handle, reason: why });
         continue;
       }
-      invocations.push(this.createInvocation(agent, ch, message, author, parentDepth + 1));
+      invocations.push(this.createInvocation(agent, ch, message, author, parentDepth + 1, opts.assigned));
     }
     return { message, invocations, skipped };
   }
@@ -475,7 +480,7 @@ export class Room {
     return null;
   }
 
-  private createInvocation(agent: Agent, ch: Channel, message: Message, author: Author, depth: number): Invocation {
+  private createInvocation(agent: Agent, ch: Channel, message: Message, author: Author, depth: number, assigned = false): Invocation {
     const inv: Invocation = {
       id: id("inv"),
       agent_id: agent.id,
@@ -488,13 +493,14 @@ export class Room {
       depth,
       status: "queued",
       error: null,
+      assigned: assigned ? 1 : 0,
       created_at: this.now(),
       updated_at: this.now(),
     };
     this.db
       .query(
-        `INSERT INTO invocations (id, agent_id, owner_id, channel_id, root_id, message_id, requested_by_kind, requested_by_id, depth, status, error, created_at, updated_at)
-         VALUES ($id, $agent_id, $owner_id, $channel_id, $root_id, $message_id, $requested_by_kind, $requested_by_id, $depth, $status, $error, $created_at, $updated_at)`,
+        `INSERT INTO invocations (id, agent_id, owner_id, channel_id, root_id, message_id, requested_by_kind, requested_by_id, depth, status, error, assigned, created_at, updated_at)
+         VALUES ($id, $agent_id, $owner_id, $channel_id, $root_id, $message_id, $requested_by_kind, $requested_by_id, $depth, $status, $error, $assigned, $created_at, $updated_at)`,
       )
       .run(inv);
     this.emit("invocation.updated", { invocation: inv });
@@ -650,10 +656,20 @@ export class Room {
    * The owner's bb takes a queued invocation. `seat` identifies the bb install;
    * a repeated claim by the same seat (lost response) returns claimed again.
    */
-  claimInvocation(owner: Member, invocationId: string, seat: string | null = null): { invocation: Invocation; claimed: boolean } {
+  claimInvocation(owner: Member, invocationId: string, seat: string | null = null, version: string | null = null): { invocation: Invocation; claimed: boolean } {
     const inv = this.invocation(invocationId);
     if (!inv) throw new RoomError(404, `no invocation ${invocationId}`);
     if (inv.owner_id !== owner.id) throw new RoomError(403, "not your agent's invocation");
+    // A call not from the owner is handed out only while such calls are on, and only to a plugin that guards it.
+    const guest = !(inv.requested_by_kind === "member" && inv.requested_by_id === inv.owner_id);
+    if (guest && inv.status === "queued") {
+      const why = !this.guestCalls
+        ? "вызовы чужих агентов выключены администратором"
+        : !version || MIN_GUEST_PLUGIN_VERSION.localeCompare(version, undefined, { numeric: true }) > 0
+          ? `у хозяина агента старый плагин team: для чужих вызовов нужен ${MIN_GUEST_PLUGIN_VERSION} или новее`
+          : null;
+      if (why) return { invocation: this.closeInvocation(inv.id, why), claimed: false };
+    }
     const r = this.db.query(`UPDATE invocations SET status = 'delivered', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'queued'`).run(seat, this.now(), inv.id);
     const fresh = this.invocation(inv.id)!;
     if (r.changes) this.emit("invocation.updated", { invocation: fresh });
@@ -746,7 +762,7 @@ export class Room {
     const why = this.refuseInvocation(agent, ch, { kind: "member", id: caller.id }, caller, 0);
     if (why) throw new RoomError(409, why);
     const taken = this.saveTask(root, { status: "taken", assignee_id: caller.id, agent_id: agent.id, updated_by: caller.id });
-    const res = this.postMessage(caller, { channel: ch.id, root_id: root.id, text: `@${agent.handle} возьми эту ветку в работу: переписка и файлы выше.` });
+    const res = this.postMessage(caller, { channel: ch.id, root_id: root.id, text: `@${agent.handle} возьми эту ветку в работу: переписка и файлы выше.` }, { assigned: true });
     return { message: res.message, invocations: res.invocations, task: taken };
   }
 

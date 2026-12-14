@@ -15,6 +15,7 @@ let vasyaToken: string;
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), "team-client-"));
   room = new Room(join(dir, "t.sqlite"));
+  room.guestCalls = true;
   srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {} });
   kotToken = room.addMember("kot").token;
   vasyaToken = room.addMember("vasya").token;

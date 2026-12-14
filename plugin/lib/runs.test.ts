@@ -178,6 +178,7 @@ beforeEach(() => {
   guardArmed = true;
   dir = mkdtempSync(join(tmpdir(), "team-runs-"));
   room = new Room(join(dir, "t.sqlite"));
+  room.guestCalls = true;
   srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {} });
   kot = room.addMember("kot");
   vasya = room.addMember("vasya");
@@ -740,14 +741,17 @@ describe("files of the thread", () => {
     expect(JSON.stringify(input(1)[0])).not.toContain("-a.log");
   });
 
-  test("the owner's call gets them as attachments", async () => {
+  test("«give the thread to my agent» attaches the files of the whole thread; an ordinary call of the owner does not", async () => {
     const runs = makeRuns();
     const f = (await vasyaClient.upload(new TextEncoder().encode("x"), "note.txt", "text/plain")).file.id;
     const root = (await vasyaClient.post({ channel: "general", text: "файл", file_ids: [f] })).message;
-    const inv = (await kotClient.post({ channel: "general", text: "@kot-dev прочитай", root_id: root.id })).invocations[0]!;
-    await runs.take(inv);
-    const t = [...bbFake.threads.values()][0]!;
-    const input = t.events.find((e) => e.type === "client/turn/requested")!.data.input as { type: string; name?: string }[];
-    expect(input.slice(1).map((x) => x.name)).toEqual(["note.txt"]);
+    const inputs = () => [...bbFake.threads.values()].flatMap((t) => t.events.filter((e) => e.type === "client/turn/requested").map((e) => (e.data.input as { name?: string }[]).slice(1).map((x) => x.name)));
+    await runs.take((await kotClient.post({ channel: "general", text: "@kot-dev прочитай", root_id: root.id })).invocations[0]!);
+    expect(inputs()).toEqual([[]]);
+    await answer(runs, [...bbFake.threads.values()][0]!.id, "ок");
+    const assigned = room.assignAgent(kot.member, root.id, "kot-dev").invocations[0]!;
+    expect(assigned.assigned).toBe(1);
+    await runs.take(assigned);
+    expect(inputs()).toHaveLength(2);
   });
 });

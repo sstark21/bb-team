@@ -93,6 +93,7 @@ describe("routes and shares", () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "team-linear-"));
     room = new Room(join(dir, "t.sqlite"));
+    room.guestCalls = true;
   });
   afterEach(() => {
     room.close();
@@ -139,6 +140,7 @@ describe("POST /api/hooks/linear", () => {
     now = NOW;
     dir = mkdtempSync(join(tmpdir(), "team-hook-"));
     room = new Room(join(dir, "t.sqlite"));
+    room.guestCalls = true;
   });
   afterEach(() => {
     srv?.stop();

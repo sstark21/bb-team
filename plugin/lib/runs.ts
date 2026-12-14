@@ -325,12 +325,15 @@ export class Runs {
     const attachments: { name: string; path: string }[] = [];
     const files: Record<string, unknown>[] = [];
     const seenBefore = threadId ? (conv?.seen_up_to ?? 0) : 0;
-    // Files of the whole thread (of the new messages in a continued conversation), newest first
-    // within the limit; the message that called is always included.
+    // A guest (in its own copy) and «give the thread to my agent» get the files of the whole
+    // thread (of the new messages in a continued conversation), newest first within the limit.
+    // An ordinary call of the owner gets the files of its own message only: files of other
+    // people reach the owner's checkout only when the owner asks for the whole thread.
     const skippedFiles: string[] = [];
     const wanted = new Map(trigger.files.map((f) => [f.id, f]));
     let size = trigger.files.reduce((n, f) => n + f.size, 0);
-    for (const f of messages.filter((m) => m.id > seenBefore).flatMap((m) => m.files).reverse()) {
+    const whole = mode === "guest" || !!inv.assigned;
+    for (const f of whole ? messages.filter((m) => m.id > seenBefore).flatMap((m) => m.files).reverse() : []) {
       if (wanted.has(f.id)) continue;
       if (wanted.size >= MAX_CALL_FILES || size + f.size > MAX_CALL_BYTES) skippedFiles.push(f.name);
       else {

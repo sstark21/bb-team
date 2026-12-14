@@ -13,6 +13,7 @@ let srv: RoomServer;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "team-http-"));
   room = new Room(join(dir, "t.sqlite"));
+  room.guestCalls = true;
   srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {} });
 });
 afterEach(() => {
@@ -144,9 +145,9 @@ test("claim: the same seat may claim again after a lost response; another seat m
   room.updateAgent(kot.member, "kot-dev", { policy: "all" });
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
-  expect(room.claimInvocation(kot.member, inv.id, "seat_a").claimed).toBe(true);
-  expect(room.claimInvocation(kot.member, inv.id, "seat_a").claimed).toBe(true);
-  expect(room.claimInvocation(kot.member, inv.id, "seat_b").claimed).toBe(false);
+  expect(room.claimInvocation(kot.member, inv.id, "seat_a", "0.6.0").claimed).toBe(true);
+  expect(room.claimInvocation(kot.member, inv.id, "seat_a", "0.6.0").claimed).toBe(true);
+  expect(room.claimInvocation(kot.member, inv.id, "seat_b", "0.6.0").claimed).toBe(false);
   room.setInvocationStatus(kot.member, inv.id, "done");
   expect(room.setInvocationStatus(kot.member, inv.id, "running").status).toBe("done");
 });
@@ -158,7 +159,7 @@ test("calls taken before 0.3 (no seat) are closed once when the server starts", 
   room.updateAgent(kot.member, "kot-dev", { policy: "all" });
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   const old = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
-  room.claimInvocation(kot.member, old.id); // an old plugin: no seat
+  room.claimInvocation(kot.member, old.id, null, "0.6.0"); // an old plugin: no seat
   room.db.query(`DELETE FROM meta WHERE key = 'pre_seat_calls_closed'`).run();
   const again = new Room(join(dir, "t.sqlite")); // restart
   expect(again.invocation(old.id)).toMatchObject({ status: "failed" });
@@ -188,8 +189,8 @@ test("cancel: the owner or an admin; the requester cannot; open calls are listed
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   const a = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev a" }).invocations[0]!;
   const b = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev b" }).invocations[0]!;
-  room.claimInvocation(kot.member, a.id, "seat_1");
-  room.claimInvocation(kot.member, b.id, "seat_1");
+  room.claimInvocation(kot.member, a.id, "seat_1", "0.6.0");
+  room.claimInvocation(kot.member, b.id, "seat_1", "0.6.0");
   const open = await fetch(`${srv.url}/api/invocations/open`, { headers: { authorization: `Bearer ${kot.token}` } });
   expect(((await open.json()) as { invocations: unknown[] }).invocations).toHaveLength(2);
   expect(() => room.cancelInvocation(vasya.member, a.id)).toThrow("only the agent's owner");
@@ -199,13 +200,14 @@ test("cancel: the owner or an admin; the requester cannot; open calls are listed
 
 test("team-admin: open agents, closing one, open calls, cancelling one", async () => {
   const room = new Room(join(dir, "team.sqlite")); // the file team-admin opens
+  room.guestCalls = true;
   const kot = room.addMember("kot");
   const vasya = room.addMember("vasya");
   room.addAgent(kot.member, "kot-dev");
   room.updateAgent(kot.member, "kot-dev", { policy: "all" });
   room.setChannelAgent(kot.member, "general", "kot-dev", true);
   const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
-  room.claimInvocation(kot.member, inv.id, "seat_1");
+  room.claimInvocation(kot.member, inv.id, "seat_1", "0.6.0");
   const admin = (...args: string[]) => {
     const p = Bun.spawnSync(["bun", join(import.meta.dir, "../src/admin.ts"), ...args], { env: { ...process.env, TEAM_DATA_DIR: dir } });
     return p.stdout.toString() + p.stderr.toString();

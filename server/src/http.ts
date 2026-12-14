@@ -152,7 +152,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     if (existsSync(built)) return (archive = built);
     if (!existsSync(join(root, "plugin", "server.ts"))) return (archive = null);
     const out = join(opts.dataDir, "team-plugin.tar.gz");
-    const r = Bun.spawnSync(["tar", "-czf", out, "--exclude=node_modules", "--exclude=dist", "--exclude=.bb-plugin", "-C", root, "plugin"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    const r = Bun.spawnSync(["tar", "-czf", out, "--exclude=node_modules", "--exclude=dist", "--exclude=.bb-plugin", "--exclude=.env", "--exclude=*.env", "-C", root, "plugin"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
     return (archive = r.exitCode === 0 ? out : null);
   };
 
@@ -193,6 +193,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     if (m === "GET" && (mm = p.match(/^\/api\/threads\/(\d+)$/))) {
       const id = Number(mm[1]);
       const messages = room.thread(id);
+      if (!messages.length) throw new RoomError(404, `no message ${id}`);
       const root = messages[0]!.id;
       return json({ messages, invocations: room.invocationsForRoot(root), task: room.task(root) });
     }
@@ -283,7 +284,8 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/claim$/))) {
       const b = req.headers.get("content-type")?.includes("json") ? await body() : {};
       const seat = typeof b.seat === "string" && /^[a-z0-9_-]{8,64}$/i.test(b.seat) ? b.seat : null;
-      return json(room.claimInvocation(me, mm[1]!, seat));
+      const version = typeof b.version === "string" && /^\d+\.\d+\.\d+$/.test(b.version) ? b.version : null;
+      return json(room.claimInvocation(me, mm[1]!, seat, version));
     }
     if (m === "POST" && (mm = p.match(/^\/api\/invocations\/(inv_[0-9a-f]+)\/status$/))) {
       const b = await body();
