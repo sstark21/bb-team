@@ -336,10 +336,14 @@ export class Runs {
     }
     for (const f of wanted.values()) {
       const bytes = await room.download(f.id);
+      // A guest reads every file from its own copy, images too: bb's attachment paths are outside its reach.
+      if (mode === "guest") {
+        attachments.push({ name: f.name, path: this.d.guests.attach(key, f.id, f.name, bytes) });
+        continue;
+      }
       const up = await this.d.threads.upload(projectId, bytes, f.name.replace(/@/g, "_"), f.mime);
-      attachments.push({ name: f.name, path: mode === "guest" ? this.d.guests.attach(key, f.id, f.name, bytes) : String(up.path) });
-      // bb's own copy is outside a guest's reach: a guest gets only images this way (they are inlined)
-      if (mode !== "guest" || up.type === "localImage") files.push(up);
+      attachments.push({ name: f.name, path: String(up.path) });
+      files.push(up);
     }
     let links: LinkData[] = [];
     try {
