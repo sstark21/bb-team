@@ -11,6 +11,5 @@ rsync -az --delete \
   --exclude 'node_modules' --exclude 'dist' --exclude 'data/' --exclude '.env' \
   --exclude 'tunnel/*.json' --exclude 'tunnel/config.yml' --exclude 'tunnel/cert.pem' \
   "$ROOT/server" "$ROOT/deploy" "$ROOT/.dockerignore" "$HOST:$DEST/"
-ssh "$HOST" "mkdir -p '$DEST/plugin/lib'"
-rsync -az "$ROOT/plugin/lib/protocol.ts" "$HOST:$DEST/plugin/lib/protocol.ts"
+rsync -az --delete --exclude 'node_modules' --exclude 'dist' --exclude '.bb-plugin' "$ROOT/plugin" "$HOST:$DEST/"
 ssh "$HOST" "cd '$DEST/deploy' && { [ -f .env ] || cp .env.example .env; } && docker compose --env-file .env up -d --build && sleep 3 && ./team-admin status"

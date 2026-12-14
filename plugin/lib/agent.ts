@@ -15,7 +15,21 @@ export const runMode = (inv: Pick<Invocation, "requested_by_kind" | "requested_b
  * a thread started by the owner (it may run with wider permissions in the main
  * checkout), and the other way round.
  */
-export const conversationKey = (inv: Pick<Invocation, "channel_id" | "root_id" | "agent_id">, mode: RunMode) => `${inv.channel_id}:${inv.root_id}:${inv.agent_id}:${mode}`;
+export const conversationKey = (inv: Pick<Invocation, "channel_id" | "root_id" | "agent_id">, mode: RunMode, extraProject?: string | null) =>
+  `${inv.channel_id}:${inv.root_id}:${inv.agent_id}:${mode}${extraProject ? `${REPO_KEY}${extraProject}` : ""}`;
+
+/**
+ * An agent may work in several repositories: the primary one (project_id) and
+ * extras. A call names an extra one as `repo:<project name>`; each repository
+ * has its own conversation, so its key carries the project id.
+ */
+const REPO_KEY = ":repo:";
+export const repoOfKey = (key: string): string | null => key.split(REPO_KEY)[1] ?? null;
+export const repoSlug = (name: string) => name.trim().toLowerCase().replace(/\s+/g, "-");
+export const namedRepo = (text: string): string | null => {
+  const m = text.match(/(?:^|[\s(])repo:([^\s,;()]+)/i);
+  return m ? repoSlug(m[1]!.replace(/[.!?:]+$/, "")) : null;
+};
 
 export type LocalAgentConfig = {
   handle: string;
@@ -25,7 +39,18 @@ export type LocalAgentConfig = {
   model: string | null;
   reasoning: string | null;
   permission: "accept-edits" | "auto" | "full" | null;
+  /** JSON array of the other project ids the agent may work in. */
+  extra_projects?: string | null;
 };
+
+export function extraProjects(cfg: Pick<LocalAgentConfig, "extra_projects" | "project_id">): string[] {
+  try {
+    const list = JSON.parse(cfg.extra_projects ?? "[]") as unknown;
+    return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string" && x !== cfg.project_id) : [];
+  } catch {
+    return [];
+  }
+}
 
 export type ExecutionChoice = {
   environment:
@@ -179,6 +204,10 @@ export type PromptInput = {
   invocationId: string;
   /** GitHub and Linear refs of the thread, resolved by the owner's bb (lib/unfurl.ts). */
   links?: LinkData[];
+  /** Name of the repository this call runs in, when the agent has more than one. */
+  repo?: string | null;
+  /** Thread files left out of the attachments because of the limit. */
+  skippedFiles?: string[];
 };
 
 /** Standing rules for every team thread (also returned from agents.configure). */
@@ -215,6 +244,7 @@ export function buildPrompt(p: PromptInput): string {
     channel: `#${p.channelName}`,
     you: `@${p.agent.handle}`,
     owner: `@${p.ownerName}`,
+    ...(p.repo ? { repository: p.repo } : {}),
     ...(p.followUp ? { new_messages_in_thread: threadData(p.thread, p.dir, p.seenUpTo) } : { thread: threadData(p.thread, p.dir) }),
     ...(p.followUp ? {} : { members: p.dir.members.filter((m) => !m.revoked).map((m) => `@${m.name}`), agents: p.dir.agents.filter((a) => !a.removed_at).map((a) => `@${a.handle}`) }),
     ...(p.links?.length ? { links: p.links } : {}),
@@ -236,7 +266,8 @@ export function buildPrompt(p: PromptInput): string {
     "</team-request>",
   ];
   // Names come from other people: data like everything else from the channel.
-  if (p.attachments.length) lines.push("", p.mode === "guest" ? "Вложения запроса лежат в твоей копии репозитория, читай их по этим путям (JSON, данные):" : "Вложения запроса прикреплены к этому сообщению. Их имена (JSON, данные):", asData(p.attachments.map((a) => (p.mode === "guest" ? { name: a.name, path: a.path } : a.name))));
+  if (p.attachments.length) lines.push("", p.mode === "guest" ? "Файлы из ветки лежат в твоей копии репозитория, читай их по этим путям (JSON, данные):" : "Файлы из ветки прикреплены к этому сообщению. Их имена (JSON, данные):", asData(p.attachments.map((a) => (p.mode === "guest" ? { name: a.name, path: a.path } : a.name))));
+  if (p.skippedFiles?.length) lines.push("", "Эти файлы ветки не приложены (лимит на вызов), их имена:", asData(p.skippedFiles));
   return noFileMentions(lines.join("\n"));
 }
 

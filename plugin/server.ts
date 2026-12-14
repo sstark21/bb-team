@@ -21,7 +21,7 @@ import { defineRpcContract, experimental_PluginRpcRefusal as Refusal, type BbPlu
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
 import pkg from "./package.json";
-import { authorName, mentionsMember, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
+import { authorName, extraProjects, mentionsMember, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
 import { teamCli } from "./lib/cli";
 import { guestCopies } from "./lib/guest";
 import {
@@ -48,6 +48,9 @@ import {
   EMPTY_INTEGRATIONS,
   integrationsSchema,
   type Integrations,
+  taskSchema,
+  TASK_ACTIONS,
+  type Task,
 } from "./lib/client";
 import { findRefs, MAX_REFS_PER_MESSAGE } from "./lib/refs";
 import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/runs";
@@ -79,6 +82,7 @@ const localAgentSchema = z.object({
   model: z.string().nullable(),
   reasoning: z.string().nullable(),
   permission: z.enum(["accept-edits", "auto", "full"]).nullable(),
+  extra_project_ids: z.array(z.string()),
 });
 /** Keys of the GitHub and Linear refs in the text (cards come separately, keyed the same way). */
 export const pageMessageSchema = messageSchema.extend({ author: z.string(), reply_count: z.number(), last_reply_at: z.number().nullable(), refs: z.array(z.string()) });
@@ -109,6 +113,13 @@ const cardsSchema = z.record(z.string(), pageCardSchema);
 export const pageInvocationSchema = invocationSchema
   .pick({ id: true, agent_id: true, owner_id: true, root_id: true, message_id: true, status: true, error: true, created_at: true, updated_at: true })
   .extend({ agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean() });
+export const pageTaskSchema = z.object({
+  root_id: z.number(),
+  status: taskSchema.shape.status,
+  assignee: z.string(),
+  mine: z.boolean(),
+  agent: z.string().nullable(),
+});
 export const teamStateSchema = z.object({
   configured: z.boolean(),
   url: z.string().nullable(),
@@ -123,10 +134,12 @@ export const teamStateSchema = z.object({
   messages: z.array(pageMessageSchema),
   invocations: z.array(pageInvocationSchema),
   cards: cardsSchema,
+  tasks: z.array(pageTaskSchema),
   /** Whether this person can turn a message into a Linear issue (has LINEAR_API_KEY). */
   linear: z.boolean(),
 });
 export type PageCardData = z.infer<typeof pageCardSchema>;
+export type PageTask = z.infer<typeof pageTaskSchema>;
 export type PageMessage = z.infer<typeof pageMessageSchema>;
 export type PageInvocation = z.infer<typeof pageInvocationSchema>;
 export type TeamState = z.infer<typeof teamStateSchema>;
@@ -136,7 +149,9 @@ const message = z.object({ message: z.string() });
 export const rpcContract = defineRpcContract({
   state: { input: z.object({ channel: z.string().optional() }).strict(), output: teamStateSchema },
   unread: { input: z.object({}).strict(), output: z.object({ total: z.number() }) },
-  thread: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ messages: z.array(pageMessageSchema), invocations: z.array(pageInvocationSchema), cards: cardsSchema }) },
+  thread: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ messages: z.array(pageMessageSchema), invocations: z.array(pageInvocationSchema), cards: cardsSchema, task: pageTaskSchema.nullable() }) },
+  setTask: { input: z.object({ messageId: z.number().int(), action: z.enum(TASK_ACTIONS) }).strict(), output: z.object({ ok: z.boolean() }) },
+  assignAgent: { input: z.object({ messageId: z.number().int(), handle: z.string() }).strict(), output: z.object({ message: z.string() }) },
   issueDraft: {
     input: z.object({ messageId: z.number().int() }).strict(),
     output: z.object({ teams: z.array(z.object({ id: z.string(), key: z.string(), name: z.string() })), teamId: z.string().nullable(), title: z.string(), description: z.string() }),
@@ -160,6 +175,7 @@ export const rpcContract = defineRpcContract({
         projectId: z.string(),
         preset: z.string().nullable().optional(),
         policy: z.enum(["all", "owner"]).optional(),
+        extraProjectIds: z.array(z.string()).max(10).optional(),
         channels: z.array(z.string()).optional(),
       })
       .strict(),
@@ -171,6 +187,7 @@ export const rpcContract = defineRpcContract({
 });
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const TASK_LABEL = { taken: "[взято]", in_progress: "[в работе]", done: "[готово]" } as const;
 
 export function readEnvFile(path: string): Record<string, string> {
   try {
@@ -229,6 +246,8 @@ export default function teamPlugin(bb: BbPluginApi) {
     `INSERT INTO seat (id) VALUES (lower(hex(randomblob(12))))`,
     `ALTER TABLE runs ADD COLUMN note TEXT`,
     `ALTER TABLE messages ADD COLUMN meta TEXT`,
+    `ALTER TABLE local_agents ADD COLUMN extra_projects TEXT`,
+    `CREATE TABLE tasks (root_id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, json TEXT NOT NULL)`,
   ]);
   /** This bb install's id in the room: which seat took a call. */
   const seat = (db.prepare(`SELECT id FROM seat LIMIT 1`).get() as { id: string }).id;
@@ -292,6 +311,13 @@ export default function teamPlugin(bb: BbPluginApi) {
     db
       .prepare(`INSERT INTO invocations (id, root_id, owner_id, status, json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, json = excluded.json, updated_at = excluded.updated_at WHERE excluded.updated_at >= invocations.updated_at`)
       .run(i.id, i.root_id, i.owner_id, i.status, JSON.stringify(i), i.updated_at);
+
+  const upsertTask = (t: Task) => db.prepare(`INSERT INTO tasks (root_id, channel_id, json) VALUES (?, ?, ?) ON CONFLICT(root_id) DO UPDATE SET channel_id = excluded.channel_id, json = excluded.json`).run(t.root_id, t.channel_id, JSON.stringify(t));
+  const dropTask = (rootId: number) => db.prepare(`DELETE FROM tasks WHERE root_id = ?`).run(rootId);
+  const taskOf = (rootId: number): Task | null => {
+    const row = db.prepare(`SELECT json FROM tasks WHERE root_id = ?`).get(rootId) as { json: string } | undefined;
+    return row ? taskSchema.parse(JSON.parse(row.json)) : null;
+  };
 
   const dir = () => ({ members: snap.members, agents: snap.agents });
   const agentById = (id: string) => snap.agents.find((a) => a.id === id) ?? null;
@@ -387,7 +413,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         const p = await bb.sdk.projects.get({ projectId });
         const source = p.sources.find((s) => s.isDefault) ?? p.sources[0];
         const path = source && "path" in source && typeof source.path === "string" && existsSync(source.path) ? source.path : null;
-        return { exists: true, hostId: source?.hostId ?? null, path };
+        return { exists: true, hostId: source?.hostId ?? null, path, name: p.name };
       } catch {
         return { exists: false, hostId: null, path: null };
       }
@@ -481,6 +507,8 @@ export default function teamPlugin(bb: BbPluginApi) {
       messages.forEach(upsertMessage);
     }
     (await client.invocations()).invocations.forEach(upsertInvocation);
+    db.prepare(`DELETE FROM tasks`).run();
+    (st.tasks ?? []).forEach(upsertTask);
     await saveSnap();
     await setCursor(st.last_event_id);
     await bb.storage.kv.set("instance", st.server.instance ?? "");
@@ -503,6 +531,10 @@ export default function teamPlugin(bb: BbPluginApi) {
         await maybePush(m);
         break;
       }
+      case "task.updated":
+        if (e.payload.task) upsertTask(e.payload.task);
+        else dropTask(e.payload.root_id);
+        break;
       case "integrations.updated":
         snap.integrations = integrationsSchema.parse(e.payload.integrations);
         await saveSnap();
@@ -689,6 +721,8 @@ export default function teamPlugin(bb: BbPluginApi) {
           const st = await client!.state(); // presence and directory may have changed while we were away
           snap = { ...snap, channels: st.channels, members: st.members, agents: st.agents, integrations: st.integrations ?? EMPTY_INTEGRATIONS };
           online = st.members.filter((m) => m.online).map((m) => m.id);
+          // tasks may have changed while an older plugin of this bb skipped their events
+          st.tasks?.forEach(upsertTask);
           await saveSnap();
         } catch (e) {
           log("warn", `state after connect: ${errText(e)}`);
@@ -767,6 +801,13 @@ export default function teamPlugin(bb: BbPluginApi) {
     // the owner may give up on a call of their own agent that is not finished
     can_cancel: i.owner_id === snap.me?.id && i.status !== "done" && i.status !== "failed",
   });
+  const pageTask = (t: Task) => ({
+    root_id: t.root_id,
+    status: t.status,
+    assignee: memberById(t.assignee_id)?.name ?? "?",
+    mine: t.assignee_id === snap.me?.id,
+    agent: t.agent_id ? (agentById(t.agent_id)?.handle ?? null) : null,
+  });
   const unread = async (ch: Channel) => {
     const read = (await bb.storage.kv.get<number>(`read:${ch.id}`)) ?? 0;
     const me = snap.me?.id ?? "";
@@ -826,6 +867,25 @@ export default function teamPlugin(bb: BbPluginApi) {
     return { identifier: issue.identifier, url: issue.url, replyId };
   }
 
+  async function applyTask(c: RoomClient, messageId: number, action: (typeof TASK_ACTIONS)[number]) {
+    const { task } = await c.setTask(messageId, action);
+    const m = await findMessage(messageId);
+    if (task) upsertTask(task);
+    else if (m) dropTask(m.root_id ?? m.id);
+    changed();
+    return task;
+  }
+  /** «Отдать моему агенту»: the room posts the mention as this person, so the call is the owner's own. */
+  async function giveToAgent(c: RoomClient, messageId: number, handle: string) {
+    if (!localAgent(handle)) throw new RoomHttpError(400, `@${handle} не настроен в этом bb: «Команда» → «Мои агенты»`);
+    const r = await c.assignAgent(messageId, handle);
+    upsertMessage(r.message);
+    r.invocations.forEach(upsertInvocation);
+    upsertTask(r.task);
+    changed();
+    return r;
+  }
+
   bb.rpc.register(rpcContract, {
     issueDraft: async ({ messageId }) => {
       if (!integrationEnv().linear) throw refuse("invalid", "нет ключа Linear: попросите агента «подключи Linear к командному чату» (LINEAR_API_KEY в team.env)");
@@ -850,6 +910,7 @@ export default function teamPlugin(bb: BbPluginApi) {
       let messages: PageMessage[] = [];
       let invocations: PageInvocation[] = [];
       let cards: Record<string, PageCard> = {};
+      const tasks = ch ? (db.prepare(`SELECT json FROM tasks WHERE channel_id = ?`).all(ch.id) as { json: string }[]).map((r) => pageTask(taskSchema.parse(JSON.parse(r.json)))) : [];
       if (ch) {
         const roots = (db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel_id = ? AND root_id IS NULL ORDER BY id DESC LIMIT 200) ORDER BY id`).all(ch.id) as MsgRow[]).map(decode);
         const counts = new Map(
@@ -877,11 +938,15 @@ export default function teamPlugin(bb: BbPluginApi) {
         members: snap.members.map((m) => ({ ...m, online: online.includes(m.id) })),
         agents: snap.agents
           .filter((a) => !a.removed_at)
-          .map((a) => ({ ...a, owner: memberById(a.owner_id)?.name ?? "?", mine: a.owner_id === snap.me?.id, local: a.owner_id === snap.me?.id ? localAgent(a.handle) : null })),
+          .map((a) => {
+            const l = a.owner_id === snap.me?.id ? localAgent(a.handle) : null;
+            return { ...a, owner: memberById(a.owner_id)?.name ?? "?", mine: a.owner_id === snap.me?.id, local: l ? { ...l, extra_project_ids: extraProjects(l) } : null };
+          }),
         channel: ch?.name ?? "general",
         messages,
         invocations,
         cards,
+        tasks,
         linear: !!integrationEnv().linear,
       };
     },
@@ -896,13 +961,16 @@ export default function teamPlugin(bb: BbPluginApi) {
           const r = await client.thread(rootId);
           r.messages.forEach(upsertMessage);
           r.invocations.forEach(upsertInvocation);
+          if (r.task) upsertTask(r.task);
+          else if (r.task === null) dropTask(rootId);
         } catch {
           // offline: show the local copy
         }
       }
       const raw = (db.prepare(`SELECT * FROM messages WHERE id = ? OR root_id = ? ORDER BY id`).all(rootId, rootId) as MsgRow[]).map(decode);
       const invs = (db.prepare(`SELECT json FROM invocations WHERE root_id = ? ORDER BY updated_at`).all(rootId) as { json: string }[]).map((r) => pageInvocation(invocationSchema.parse(JSON.parse(r.json))));
-      return { messages: raw.map((m) => pageMessage(m)), invocations: invs, cards: cardsFor(raw) };
+      const task = taskOf(rootId);
+      return { messages: raw.map((m) => pageMessage(m)), invocations: invs, cards: cardsFor(raw), task: task ? pageTask(task) : null };
     },
     post: async ({ channel, text, rootId, files }) => {
       const c = needClient();
@@ -919,6 +987,24 @@ export default function teamPlugin(bb: BbPluginApi) {
         await bb.storage.kv.set(`read:${r.message.channel_id}`, r.message.id);
         changed();
         return { messageId: r.message.id, skipped: r.skipped, invoked: r.invocations.map((i) => agentById(i.agent_id)?.handle ?? i.agent_id) };
+      } catch (e) {
+        throw asRefusal(e);
+      }
+    },
+    setTask: async ({ messageId, action }) => {
+      const c = needClient();
+      try {
+        await applyTask(c, messageId, action);
+        return { ok: true };
+      } catch (e) {
+        throw asRefusal(e);
+      }
+    },
+    assignAgent: async ({ messageId, handle }) => {
+      const c = needClient();
+      try {
+        await giveToAgent(c, messageId, handle);
+        return { message: `ветка отдана @${handle}` };
       } catch (e) {
         throw asRefusal(e);
       }
@@ -946,7 +1032,7 @@ export default function teamPlugin(bb: BbPluginApi) {
       const presets = await loadPresets();
       return { projects: list.map((p) => ({ id: p.id, name: p.name })), presets: Object.entries(presets).map(([name, p]) => ({ name, label: p.label })) };
     },
-    saveAgent: async ({ handle, title, projectId, preset, policy, channels }) => {
+    saveAgent: async ({ handle, title, projectId, preset, policy, channels, extraProjectIds }) => {
       const c = needClient();
       handle = handle.trim().toLowerCase().replace(/^@/, "");
       const existing = snap.agents.find((a) => a.handle === handle && !a.removed_at);
@@ -954,10 +1040,11 @@ export default function teamPlugin(bb: BbPluginApi) {
       try {
         const a = existing ? (await c.updateAgent(handle, { title: title ?? existing.title, ...(policy ? { policy } : {}) })).agent : (await c.addAgent(handle, title ?? "")).agent;
         if (!existing && policy) await c.updateAgent(handle, { policy });
+        const extras = extraProjectIds ? JSON.stringify([...new Set(extraProjectIds)].filter((id) => id !== projectId)) : (localAgent(a.handle)?.extra_projects ?? null);
         db.prepare(
-          `INSERT INTO local_agents (handle, project_id, preset, provider_id, model, reasoning, permission, created_at) VALUES (?, ?, ?, NULL, NULL, NULL, NULL, ?)
-           ON CONFLICT(handle) DO UPDATE SET project_id = excluded.project_id, preset = excluded.preset`,
-        ).run(a.handle, projectId, preset ?? null, Date.now());
+          `INSERT INTO local_agents (handle, project_id, preset, provider_id, model, reasoning, permission, created_at, extra_projects) VALUES (?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
+           ON CONFLICT(handle) DO UPDATE SET project_id = excluded.project_id, preset = excluded.preset, extra_projects = excluded.extra_projects`,
+        ).run(a.handle, projectId, preset ?? null, Date.now(), extras);
         if (channels) {
           for (const ch of snap.channels) {
             const want = channels.includes(ch.name);
@@ -1014,7 +1101,7 @@ export default function teamPlugin(bb: BbPluginApi) {
           .map((a) => {
             const l = a.owner_id === snap.me?.id ? localAgent(a.handle) : null;
             const chs = snap.channels.filter((c) => c.agent_ids.includes(a.id)).map((c) => `#${c.name}`).join(" ");
-            return `@${a.handle.padEnd(16)} owner @${memberById(a.owner_id)?.name ?? "?"}  ${a.policy}  ${chs || "(no channels)"}${l ? `  project ${l.project_id}${l.preset ? ` preset ${l.preset}` : ""}` : ""}`;
+            return `@${a.handle.padEnd(16)} owner @${memberById(a.owner_id)?.name ?? "?"}  ${a.policy}  ${chs || "(no channels)"}${l ? `  project ${[l.project_id, ...extraProjects(l)].join(" ")}${l.preset ? ` preset ${l.preset}` : ""}` : ""}`;
           })
           .join("\n"),
       recentRuns: () => runs.recent(10),
@@ -1035,6 +1122,18 @@ export default function teamPlugin(bb: BbPluginApi) {
       },
       insideTeamThread,
       insideTeamWorkspace,
+      taskText: (messageId) => {
+        const t = taskOf(messageId);
+        return t ? `${TASK_LABEL[t.status]} @${memberById(t.assignee_id)?.name ?? "?"}` : null;
+      },
+      setTask: async (messageId, action) => {
+        if (!client) throw new Error("not configured: see bb team status");
+        return applyTask(client, messageId, action);
+      },
+      assign: async (messageId, handle) => {
+        if (!client) throw new Error("not configured: see bb team status");
+        return giveToAgent(client, messageId, handle);
+      },
       cancel: async (id) => {
         if (!client) throw new Error("not configured: see bb team status");
         return (await client.cancel(id)).invocation;

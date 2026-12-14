@@ -102,8 +102,8 @@ describe("guest copy", () => {
   });
 
   test("attachments land in the copy under harmless names", async () => {
-    const rel = copies().attach("c1", 0, "../../CLAUDE.md", new TextEncoder().encode("x"));
-    expect(rel).toBe(join(".team-attachments", "0-.._.._CLAUDE.md"));
+    const rel = copies().attach("c1", "f_1", "../../CLAUDE.md", new TextEncoder().encode("x"));
+    expect(rel).toBe(join(".team-attachments", "f_1-.._.._CLAUDE.md"));
     expect(existsSync(join(copy, rel))).toBe(true);
     // the guest finds it by search, not only by the path in the prompt
     expect(await copies().find("c1")).toContain(rel);

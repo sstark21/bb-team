@@ -1,7 +1,8 @@
 // Messages: file chips, one message, the feed.
 import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@get-bb/plugin-sdk/app";
-import type { PageCardData, PageInvocation, PageMessage } from "../server";
+import type { PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
+import { AssignButton, TaskChip } from "./tasks";
 import { IssueDialog, LinkCards } from "./cards";
 import { day, invocationText, plural, sizeText, time, type FileMeta, type Rpc } from "./common";
 
@@ -96,6 +97,9 @@ export function MessageView({
   cards,
   onOpenThread,
   compact,
+  task,
+  agents = [],
+  linear,
 }: {
   m: PageMessage;
   rpc: Rpc;
@@ -103,6 +107,10 @@ export function MessageView({
   cards: Record<string, PageCardData>;
   onOpenThread?: (id: number) => void;
   compact?: boolean;
+  task?: PageTask | null;
+  /** My agents, for «Отдать моему агенту» on a channel message. */
+  agents?: string[];
+  linear: boolean;
 }) {
   const agent = m.author_kind === "agent";
   const [issue, setIssue] = useState(false);
@@ -115,10 +123,14 @@ export function MessageView({
           {agent ? <span className="rounded bg-primary/10 px-1 text-[10px] uppercase tracking-wide text-primary">агент</span> : null}
           {m.author_kind === "app" ? <span className="rounded bg-violet-500/10 px-1 text-[10px] uppercase tracking-wide text-violet-700 dark:text-violet-300">интеграция</span> : null}
           <span className="text-xs text-muted-foreground">{time(m.created_at)}</span>
+          {task ? <TaskChip task={task} /> : null}
           <span className="ml-auto hidden items-baseline gap-3 group-hover:flex">
-            <button type="button" onClick={() => setIssue(true)} className="text-xs text-muted-foreground hover:text-foreground" title="Создать задачу Linear из этого сообщения (вашим ключом Linear)">
-              → Linear
-            </button>
+            {onOpenThread && !compact && m.root_id === null ? <AssignButton rpc={rpc} messageId={m.id} agents={agents} /> : null}
+            {linear ? (
+              <button type="button" onClick={() => setIssue(true)} className="text-xs text-muted-foreground hover:text-foreground" title="Создать задачу Linear из этого сообщения (вашим ключом Linear)">
+                → Linear
+              </button>
+            ) : null}
             {onOpenThread && !compact ? (
               <button type="button" onClick={() => onOpenThread(m.id)} className="text-xs text-muted-foreground hover:text-foreground">
                 ответить в ветке
@@ -165,7 +177,13 @@ export function Feed({
   cards,
   rpc,
   onOpenThread,
+  tasks = [],
+  agents = [],
+  linear,
 }: {
+  tasks?: PageTask[];
+  agents?: string[];
+  linear: boolean;
   messages: PageMessage[];
   invocations: PageInvocation[];
   cards: Record<string, PageCardData>;
@@ -194,7 +212,7 @@ export function Feed({
                 <div className="h-px flex-1 bg-border" />
               </div>
             ) : null}
-            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} />
+            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} task={tasks.find((t) => t.root_id === m.id)} agents={agents} linear={linear} />
           </div>
         );
       })}

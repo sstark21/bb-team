@@ -92,6 +92,7 @@ function TeamPage({ subPath }: { subPath: string }) {
   const ch = data.channels.find((c) => c.name === data.channel);
   const conn = data.connection;
   const disabled = !data.me;
+  const myAgents = data.agents.filter((a) => a.mine && a.local).map((a) => a.handle);
 
   return (
     <div className="flex h-full min-h-0">
@@ -153,13 +154,13 @@ function TeamPage({ subPath }: { subPath: string }) {
           </div>
           {data.upgradeNeeded ? <div className="bg-yellow-500/10 px-4 py-1 text-xs">Сервер ждёт более новую версию плагина: bb plugin update team</div> : null}
           <div className="min-h-0 flex-1 overflow-y-auto px-2">
-            <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} />
+            <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} tasks={data.tasks} agents={myAgents} linear={data.linear} />
           </div>
           <Composer rpc={rpc} channel={data.channel} rootId={null} mentionables={mentionables} disabled={disabled} placeholder={`Написать в #${data.channel}… (@ — упомянуть человека или агента)`} />
         </main>
       )}
       {threadId !== null && !agentsOpen ? (
-        <ThreadPanel rpc={rpc} rootId={threadId} channel={data.channel} mentionables={mentionables} disabled={disabled} onClose={() => setThreadId(null)} version={version} />
+        <ThreadPanel rpc={rpc} rootId={threadId} channel={data.channel} mentionables={mentionables} disabled={disabled} onClose={() => setThreadId(null)} version={version} agents={myAgents} linear={data.linear} />
       ) : null}
     </div>
   );

@@ -1,0 +1,113 @@
+// Tasks on channel threads, "give to my agent", the guest switch and the plugin archive.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startServer, type RoomServer } from "../src/http";
+import { Room } from "../src/room";
+
+const dir = mkdtempSync(join(tmpdir(), "team-tasks-"));
+const room = new Room(join(dir, "team.sqlite"));
+let srv: RoomServer;
+const kot = room.addMember("kot");
+const vasya = room.addMember("vasya");
+
+beforeAll(() => {
+  srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {} });
+  room.addAgent(kot.member, "kot-dev");
+  room.setChannelAgent(kot.member, "general", "kot-dev", true);
+});
+afterAll(() => {
+  srv.stop();
+  room.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const post = (who: typeof kot, text: string, root_id?: number) => room.postMessage(who.member, { channel: "general", text, root_id });
+const call = (who: typeof kot, method: string, path: string, body?: unknown) =>
+  fetch(`${srv.url}${path}`, { method, headers: { authorization: `Bearer ${who.token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+
+describe("tasks", () => {
+  test("a person takes, starts, finishes and drops a thread; a reply id points at its root", () => {
+    const root = post(vasya, "надо починить вход").message;
+    const reply = post(kot, "посмотрю", root.id).message;
+    const taken = room.setTask(kot.member, reply.id, "take")!;
+    expect(taken).toMatchObject({ root_id: root.id, status: "taken", assignee_id: kot.member.id, agent_id: null });
+    expect(room.setTask(kot.member, root.id, "start")!.status).toBe("in_progress");
+    expect(room.setTask(vasya.member, root.id, "done")).toMatchObject({ status: "done", assignee_id: kot.member.id, updated_by: vasya.member.id });
+    expect(room.setTask(vasya.member, root.id, "drop")).toBeNull();
+    expect(room.tasks().some((t) => t.root_id === root.id)).toBe(false);
+    expect(room.eventsSince(0, 5000).events.filter((e) => e.type === "task.updated").at(-1)!.payload).toEqual({ root_id: root.id, task: null });
+    expect(() => room.setTask(kot.member, 99999, "take")).toThrow("no message");
+    expect(() => room.setTask(kot.member, root.id, "bogus" as never)).toThrow("task action");
+  });
+
+  test("a running call of the assignee's agent moves a taken task to in_progress, and never to done", () => {
+    const root = post(vasya, "отчёт").message;
+    room.setTask(kot.member, root.id, "take");
+    const [inv] = post(kot, "@kot-dev сделай", root.id).invocations;
+    room.claimInvocation(kot.member, inv!.id, "seat-kot-1");
+    room.setInvocationStatus(kot.member, inv!.id, "running");
+    expect(room.task(root.id)).toMatchObject({ status: "in_progress", agent_id: inv!.agent_id });
+    room.setInvocationStatus(kot.member, inv!.id, "done");
+    expect(room.task(root.id)!.status).toBe("in_progress");
+  });
+
+  test("give to my agent: a visible message, a call by the owner, a taken task", async () => {
+    const root = post(vasya, "вот лог ошибки").message;
+    expect((await call(vasya, "POST", `/api/threads/${root.id}/assign`, { agent: "kot-dev" })).status).toBe(403);
+    const res = await call(kot, "POST", `/api/threads/${root.id}/assign`, { agent: "kot-dev" });
+    expect(res.status).toBe(201);
+    const out = (await res.json()) as { message: { root_id: number; text: string }; invocations: { requested_by_id: string; owner_id: string; root_id: number }[]; task: { status: string; agent_id: string } };
+    expect(out.message.root_id).toBe(root.id);
+    expect(out.invocations).toHaveLength(1);
+    expect(out.invocations[0]!.requested_by_id).toBe(out.invocations[0]!.owner_id);
+    expect(out.task.status).toBe("taken");
+    const thread = (await (await call(vasya, "GET", `/api/threads/${root.id}`)).json()) as { task: { status: string } };
+    expect(thread.task.status).toBe("taken");
+    const state = (await (await call(vasya, "GET", "/api/state")).json()) as { tasks: { root_id: number }[] };
+    expect(state.tasks.some((t) => t.root_id === root.id)).toBe(true);
+  });
+
+  test("give to an agent that is not in the channel: refused, nothing posted, no task", async () => {
+    room.addAgent(kot.member, "kot-side");
+    const root = post(vasya, "ещё одно").message;
+    const before = room.thread(root.id).length;
+    const res = await call(kot, "POST", `/api/threads/${root.id}/assign`, { agent: "kot-side" });
+    expect(res.status).toBe(409);
+    expect(room.thread(root.id)).toHaveLength(before);
+    expect(room.task(root.id)).toBeNull();
+  });
+});
+
+describe("guest switch", () => {
+  test("off: nobody but the owner calls an agent, neither people nor agents; on: an open agent answers", () => {
+    room.updateAgent(kot.member, "kot-dev", { policy: "all" });
+    room.guestCalls = false;
+    const refused = post(vasya, "@kot-dev привет");
+    expect(refused.invocations).toHaveLength(0);
+    expect(refused.skipped[0]!.reason).toContain("выключены администратором");
+    room.addAgent(vasya.member, "vasya-dev");
+    room.setChannelAgent(vasya.member, "general", "vasya-dev", true);
+    const byAgent = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev от агента", as_agent: "vasya-dev" });
+    expect(byAgent.invocations).toHaveLength(0);
+    expect(post(kot, "@kot-dev свой").invocations).toHaveLength(1);
+    room.guestCalls = true;
+    expect(post(vasya, "@kot-dev привет").invocations).toHaveLength(1);
+  });
+});
+
+describe("plugin archive", () => {
+  test("a member downloads the plugin's sources; without a token nothing", async () => {
+    expect((await fetch(`${srv.url}/api/plugin.tar.gz`)).status).toBe(401);
+    const res = await call(vasya, "GET", "/api/plugin.tar.gz");
+    expect(res.status).toBe(200);
+    const file = join(dir, "got.tar.gz");
+    writeFileSync(file, new Uint8Array(await res.arrayBuffer()));
+    const list = execFileSync("tar", ["-tzf", file]).toString().split("\n");
+    expect(list).toContain("plugin/server.ts");
+    expect(list).toContain("plugin/guard/guard.cjs");
+    expect(list.some((f) => f.includes("node_modules") || f.endsWith(".env"))).toBe(false);
+  });
+});

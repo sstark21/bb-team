@@ -4,6 +4,7 @@
 // person who owns it.
 import { cliCommand, defineCli, PluginCliError, type PluginCliRegistration } from "@get-bb/plugin-sdk";
 import type { ConnectionStatus, Member, Message, PostResult, ServerInfo } from "./client";
+import { TASK_ACTIONS, type TaskAction } from "./protocol";
 import type { RunRow } from "./runs";
 
 export type CliDeps = {
@@ -30,6 +31,11 @@ export type CliDeps = {
   cancel: (invocationId: string) => Promise<{ id: string; status: string; error: string | null }>;
   /** GitHub and Linear: whose credentials, what the room routes and shares. */
   integrationsText: () => Promise<string>;
+  /** "[в работе] @kot" for the root message of a task, else null. */
+  taskText: (messageId: number) => string | null;
+  setTask: (messageId: number, action: TaskAction) => Promise<{ status: string } | null>;
+  /** «Отдать моему агенту»: the whole thread to the person's own agent. */
+  assign: (messageId: number, handle: string) => Promise<{ message: { id: number } }>;
   /** A person turns a chat message into a Linear issue (their own Linear key). */
   createIssue: (messageId: number, team: string | null, title: string | null) => Promise<{ identifier: string; url: string; replyId: number | null }>;
 };
@@ -108,9 +114,38 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
         run: ({ options }) => {
           const rows = d.read(options.channel, options.n, options.root ?? null);
           return ok(
-            rows.map((m) => `${m.id}${m.root_id ? ` ↳${m.root_id}` : ""}  ${time(m.created_at)}  ${d.author(m)}: ${oneLine(m.text, 200)}${m.files.length ? `  [${m.files.map((f) => f.name).join(", ")}]` : ""}`).join("\n") ||
+            rows.map((m) => `${m.id}${m.root_id ? ` ↳${m.root_id}` : ""}  ${time(m.created_at)}  ${d.author(m)}: ${m.root_id ? "" : `${d.taskText(m.id) ?? ""} `.trimStart()}${oneLine(m.text, 200)}${m.files.length ? `  [${m.files.map((f) => f.name).join(", ")}]` : ""}`).join("\n") ||
               "no messages",
           );
+        },
+      }),
+      task: cliCommand({
+        summary: "Status of a thread as a task: take, start, done or drop (people only; refused inside team threads)",
+        positionals: [
+          { name: "message", description: "Message id of the thread (bb team read shows ids)", required: true },
+          { name: "action", description: TASK_ACTIONS.join(" | "), required: true },
+        ],
+        run: async ({ positionals }, ctx) => {
+          await refuseInTeamThread(d, ctx, "bb team task", "Task statuses are set by people.");
+          const id = Number(positionals.message);
+          const action = positionals.action as TaskAction;
+          if (!Number.isInteger(id) || id < 1 || !TASK_ACTIONS.includes(action)) throw new PluginCliError(`usage: bb team task <message id> ${TASK_ACTIONS.join("|")}`);
+          const t = await d.setTask(id, action);
+          return ok(t ? `task ${t.status}` : "not a task any more");
+        },
+      }),
+      assign: cliCommand({
+        summary: "Give a whole thread with its files to your own agent (people only; refused inside team threads)",
+        positionals: [
+          { name: "message", description: "Message id of the thread", required: true },
+          { name: "agent", description: "Your agent's @name", required: true },
+        ],
+        run: async ({ positionals }, ctx) => {
+          await refuseInTeamThread(d, ctx, "bb team assign", "Giving a thread to an agent is the person's action.");
+          const id = Number(positionals.message);
+          if (!Number.isInteger(id) || id < 1) throw new PluginCliError("usage: bb team assign <message id> <agent>");
+          const r = await d.assign(id, positionals.agent.replace(/^@/, ""));
+          return ok(`given: message ${r.message.id}`);
         },
       }),
       cancel: cliCommand({

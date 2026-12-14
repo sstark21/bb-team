@@ -18,7 +18,7 @@
 // One conversation (channel, thread root, agent, mode) has at most one call in
 // starting/running at a time, and calls of one conversation start in order.
 import type { Directory, LocalAgentConfig, RunMode } from "./agent";
-import { buildPrompt, channelReply, conversationKey, execution, noFileMentions, runMode, scrubSecrets } from "./agent";
+import { buildPrompt, channelReply, conversationKey, execution, extraProjects, namedRepo, noFileMentions, repoOfKey, repoSlug, runMode, scrubSecrets } from "./agent";
 import type { GuestCopies } from "./guest";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
 import type { TurnState } from "./turns";
@@ -86,7 +86,7 @@ export type ThreadsPort = {
   findSpawned(projectId: string, invocationId: string): Promise<string | null>;
   upload(projectId: string, bytes: Uint8Array, name: string, mime: string): Promise<Record<string, unknown>>;
   /** `path` is the project's checkout when it is on this machine, else null. */
-  projectHost(projectId: string): Promise<{ exists: boolean; hostId: string | null; path: string | null }>;
+  projectHost(projectId: string): Promise<{ exists: boolean; hostId: string | null; path: string | null; name?: string | null }>;
 };
 
 export type RetryDecision = { kind: "retry"; sendAt: number } | { kind: "decline"; reason: string };
@@ -131,6 +131,9 @@ const DECISION_WAIT_MS = 60_000;
 export const STALL_MS = 10 * 60_000;
 /** A call another seat (or no seat, before 0.3) took is closed as lost after this long. */
 const FOREIGN_ORPHAN_MS = 24 * 3600_000;
+/** Files of the thread given to one call; the newest win, the rest are only named. */
+export const MAX_CALL_FILES = 20;
+const MAX_CALL_BYTES = 60 * 1024 * 1024;
 /** How often the room's open calls are compared with this bb's (startup always looks). */
 const ORPHAN_SCAN_MS = 10 * 60_000;
 
@@ -185,7 +188,10 @@ export class Runs {
     if (this.run(inv.id) || this.claiming.has(inv.id)) return;
     this.claiming.add(inv.id);
     let claimed: Invocation;
+    let key: string;
     try {
+      // before the claim: if the thread cannot be read, the call is retried later
+      key = await this.keyFor(inv);
       const r = await room.claim(inv.id, this.d.seat);
       if (!r.claimed) return; // another seat of this owner took it, or it is no longer queued
       claimed = r.invocation;
@@ -198,12 +204,42 @@ export class Runs {
       this.claiming.delete(inv.id);
     }
     this.d.sawInvocation?.(claimed);
-    const key = conversationKey(claimed, runMode(claimed));
     const t = this.now();
     this.d.db
       .prepare(`INSERT OR IGNORE INTO runs (invocation_id, conv_key, thread_id, status, payload, created_at, updated_at) VALUES (?, ?, NULL, 'waiting', ?, ?, ?)`)
       .run(claimed.id, key, JSON.stringify(claimed), t, t);
     await this.kick(key);
+  }
+
+  /** The agent's repositories by the name a message may use. */
+  private async repos(cfg: LocalAgentConfig): Promise<{ id: string; name: string }[]> {
+    const out: { id: string; name: string }[] = [];
+    for (const id of [cfg.project_id, ...extraProjects(cfg)]) {
+      const p = await this.d.threads.projectHost(id);
+      if (p.exists) out.push({ id, name: repoSlug(p.name ?? id) });
+    }
+    return out;
+  }
+
+  /**
+   * The conversation a call belongs to. With several repositories: the one the
+   * message names, else the one this branch used last, else the primary.
+   */
+  private async keyFor(inv: Invocation): Promise<string> {
+    const mode = runMode(inv);
+    const base = conversationKey(inv, mode);
+    const cfg = this.d.localAgent(this.d.agent(inv.agent_id)?.handle ?? "");
+    const room = this.d.room();
+    if (!cfg || !room || !extraProjects(cfg).length) return base;
+    const named = namedRepo((await room.thread(inv.root_id)).messages.find((m) => m.id === inv.message_id)?.text ?? "");
+    if (named) {
+      const hit = (await this.repos(cfg)).find((r) => r.name === named);
+      // an unknown name is reported by dispatch
+      return hit && hit.id !== cfg.project_id ? conversationKey(inv, mode, hit.id) : base;
+    }
+    const last = this.d.db.prepare(`SELECT conv_key FROM runs WHERE conv_key = ? OR substr(conv_key, 1, length(?)) = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(base, `${base}:`, `${base}:`) as { conv_key: string } | undefined;
+    const used = last ? repoOfKey(last.conv_key) : null;
+    return used && extraProjects(cfg).includes(used) ? last!.conv_key : base;
   }
 
   /** Start the next waiting call of a conversation unless one is already in progress. Serialized per key. */
@@ -243,6 +279,17 @@ export class Runs {
     const cfg = this.d.localAgent(agent.handle);
     if (!cfg) throw new Error(`@${agent.handle} не настроен в bb хозяина: нужен проект (страница «Команда» → «Мои агенты»)`);
     const mode = runMode(inv);
+    const projectId = repoOfKey(key) ?? cfg.project_id;
+    const several = extraProjects(cfg).length > 0;
+    if (projectId !== cfg.project_id && !extraProjects(cfg).includes(projectId)) throw new Error("этот репозиторий больше не подключён к агенту");
+    let repo: string | null = null;
+    if (several) {
+      const repos = await this.repos(cfg);
+      const text = (await room.thread(inv.root_id)).messages.find((m) => m.id === inv.message_id)?.text ?? "";
+      const named = namedRepo(text);
+      if (named && !repos.some((r) => r.name === named)) throw new Error(`у @${agent.handle} нет репозитория «${named}». Есть: ${repos.map((r) => `repo:${r.name}`).join(", ")}`);
+      repo = repos.find((r) => r.id === projectId)?.name ?? null;
+    }
     const conv = this.conversation(key);
     let threadId = conv?.thread_id ?? null;
     if (threadId && !(await this.d.threads.alive(threadId))) threadId = null; // archived or deleted: start over
@@ -252,8 +299,8 @@ export class Runs {
     let project: Awaited<ReturnType<ThreadsPort["projectHost"]>> | null = null;
     let guestPath: string | null = null;
     if (!threadId || mode === "guest") {
-      project = await this.d.threads.projectHost(cfg.project_id);
-      if (!project.exists) throw new Error(`проект ${cfg.project_id} не найден в bb хозяина`);
+      project = await this.d.threads.projectHost(projectId);
+      if (!project.exists) throw new Error(`проект ${projectId} не найден в bb хозяина`);
     }
     if (mode === "guest") {
       if (!project!.path) throw new Error("вызовы не от хозяина работают только с проектом на этой машине");
@@ -273,14 +320,27 @@ export class Runs {
 
     const attachments: { name: string; path: string }[] = [];
     const files: Record<string, unknown>[] = [];
-    for (const [i, f] of trigger.files.entries()) {
+    const seenBefore = threadId ? (conv?.seen_up_to ?? 0) : 0;
+    // Files of the whole thread (of the new messages in a continued conversation), newest first
+    // within the limit; the message that called is always included.
+    const skippedFiles: string[] = [];
+    const wanted = new Map(trigger.files.map((f) => [f.id, f]));
+    let size = trigger.files.reduce((n, f) => n + f.size, 0);
+    for (const f of messages.filter((m) => m.id > seenBefore).flatMap((m) => m.files).reverse()) {
+      if (wanted.has(f.id)) continue;
+      if (wanted.size >= MAX_CALL_FILES || size + f.size > MAX_CALL_BYTES) skippedFiles.push(f.name);
+      else {
+        wanted.set(f.id, f);
+        size += f.size;
+      }
+    }
+    for (const f of wanted.values()) {
       const bytes = await room.download(f.id);
-      const up = await this.d.threads.upload(cfg.project_id, bytes, f.name.replace(/@/g, "_"), f.mime);
-      attachments.push({ name: f.name, path: mode === "guest" ? this.d.guests.attach(key, i, f.name, bytes) : String(up.path) });
+      const up = await this.d.threads.upload(projectId, bytes, f.name.replace(/@/g, "_"), f.mime);
+      attachments.push({ name: f.name, path: mode === "guest" ? this.d.guests.attach(key, f.id, f.name, bytes) : String(up.path) });
       // bb's own copy is outside a guest's reach: a guest gets only images this way (they are inlined)
       if (mode !== "guest" || up.type === "localImage") files.push(up);
     }
-    const seenBefore = threadId ? (conv?.seen_up_to ?? 0) : 0;
     let links: LinkData[] = [];
     try {
       // a continued conversation gets the refs of the new messages only
@@ -299,6 +359,8 @@ export class Runs {
       thread: messages,
       dir,
       attachments,
+      skippedFiles,
+      repo,
       seenUpTo: seenBefore,
       followUp: !!threadId,
       invocationId: inv.id,
@@ -320,7 +382,7 @@ export class Runs {
       const exec = execution(cfg, { provider: p?.provider, model: p?.model, reasoning: p?.reasoning, permission: p?.permission }, mode, project!.hostId, guestPath);
       const title = noFileMentions(`@${agent.handle} · #${this.d.channelName(inv.channel_id)}: ${cut(trigger.text.replace(/\s+/g, " ").replace(/@[\w.-]+\s*/g, "").trim() || "вызов", 60)}`);
       threadId = await this.d.threads.spawn({
-        projectId: cfg.project_id,
+        projectId,
         exec,
         input,
         title,
@@ -477,7 +539,7 @@ export class Runs {
          ON CONFLICT(invocation_id) DO UPDATE SET status = 'replying', outcome = excluded.outcome, reply = excluded.reply, updated_at = excluded.updated_at, replying_at = excluded.replying_at
          WHERE runs.status NOT IN ('replying', 'done', 'failed')`,
       )
-      .run(inv.id, conversationKey(inv, runMode(inv)), JSON.stringify(inv), t, t, outcome, reply, t);
+      .run(inv.id, this.run(inv.id)?.conv_key ?? conversationKey(inv, runMode(inv)), JSON.stringify(inv), t, t, outcome, reply, t);
     await this.deliver(inv.id);
   }
 
@@ -554,7 +616,7 @@ export class Runs {
           let threadId = r.thread_id;
           if (!threadId) {
             const cfg = this.d.localAgent(this.d.agent(inv.agent_id)?.handle ?? "");
-            threadId = cfg ? await this.d.threads.findSpawned(cfg.project_id, inv.id) : null;
+            threadId = cfg ? await this.d.threads.findSpawned(repoOfKey(r.conv_key) ?? cfg.project_id, inv.id) : null;
             if (threadId) this.recordConversation(r.conv_key, threadId, runMode(inv), inv, inv.message_id);
           } else if ((await this.d.threads.turn(threadId, inv.id, r.after_seq)).state === "absent") threadId = null;
           if (threadId) {

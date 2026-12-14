@@ -6,3 +6,6 @@ deploy
 test
 .git
 **/*.sqlite*
+**/.bb-plugin
+**/.env
+**/*.env

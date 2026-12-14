@@ -19,7 +19,7 @@ export type GuestCopies = {
   /** A guarded copy exists for this conversation. */
   ready(key: string): boolean;
   /** Put a file of the request into the copy (the guest cannot read bb's attachments). Returns its path in the copy. */
-  attach(key: string, index: number, name: string, bytes: Uint8Array): string;
+  attach(key: string, fileId: string, name: string, bytes: Uint8Array): string;
   /**
    * Search the copy for the guest, which has no shell: `git grep` for a pattern,
    * else the file list. git neither leaves the repository nor follows symlinks.
@@ -71,9 +71,11 @@ export function guestCopies(root: string, guardSource: () => string): GuestCopie
       rmSync(marker(key), { force: true });
       return dir;
     },
-    attach(key, index, name, bytes) {
-      // The index keeps a colleague's CLAUDE.md or AGENTS.md from being loaded as instructions.
-      const rel = join(".team-attachments", `${index}-${name.replace(/[^\p{L}\p{N}._-]+/gu, "_").slice(-100)}`);
+    attach(key, fileId, name, bytes) {
+      // The id prefix keeps a colleague's CLAUDE.md or AGENTS.md from being loaded as instructions,
+      // and two files of one name from overwriting each other.
+      const clean = (s: string) => s.replace(/[^\p{L}\p{N}._-]+/gu, "_");
+      const rel = join(".team-attachments", `${clean(fileId)}-${clean(name).slice(-100)}`);
       const dir = join(copy(key), ".team-attachments");
       if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(dir);
       mkdirSync(dir, { recursive: true });

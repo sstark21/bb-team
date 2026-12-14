@@ -139,6 +139,23 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
   // Keeps Cloudflare and NATs from idling the connection out.
   const ping = setInterval(() => sendAll({ type: "ping", at: Date.now() }), 30_000);
 
+  /**
+   * The plugin's sources, so a colleague installs it with their member token and
+   * needs no access to the repository. The image ships the archive; a server run
+   * from the repository packs it on demand.
+   */
+  let archive: string | null | undefined;
+  const pluginArchive = (): string | null => {
+    if (archive !== undefined) return archive;
+    const root = join(import.meta.dir, "..", "..");
+    const built = join(root, "team-plugin.tar.gz");
+    if (existsSync(built)) return (archive = built);
+    if (!existsSync(join(root, "plugin", "server.ts"))) return (archive = null);
+    const out = join(opts.dataDir, "team-plugin.tar.gz");
+    const r = Bun.spawnSync(["tar", "-czf", out, "--exclude=node_modules", "--exclude=dist", "--exclude=.bb-plugin", "-C", root, "plugin"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    return (archive = r.exitCode === 0 ? out : null);
+  };
+
   const state = (me: Member) => ({
     me,
     server: info(),
@@ -146,6 +163,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: online().includes(m.id) })),
     agents: room.agents(),
     integrations: room.integrations(),
+    tasks: room.tasks(),
     last_event_id: room.lastEventId(),
   });
 
@@ -174,7 +192,22 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     }
     if (m === "GET" && (mm = p.match(/^\/api\/threads\/(\d+)$/))) {
       const id = Number(mm[1]);
-      return json({ messages: room.thread(id), invocations: room.invocationsForRoot(id) });
+      const messages = room.thread(id);
+      const root = messages[0]!.id;
+      return json({ messages, invocations: room.invocationsForRoot(root), task: room.task(root) });
+    }
+    if (m === "POST" && (mm = p.match(/^\/api\/threads\/(\d+)\/task$/))) {
+      const b = await body();
+      return json({ task: room.setTask(me, Number(mm[1]), b.action as never) });
+    }
+    if (m === "POST" && (mm = p.match(/^\/api\/threads\/(\d+)\/assign$/))) {
+      const b = await body();
+      return json(room.assignAgent(me, Number(mm[1]), String(b.agent ?? "")), 201);
+    }
+    if (m === "GET" && p === "/api/plugin.tar.gz") {
+      const file = pluginArchive();
+      if (!file) throw new RoomError(404, "this server has no plugin archive");
+      return new Response(Bun.file(file), { headers: { "content-type": "application/gzip", "content-disposition": 'attachment; filename="team-plugin.tar.gz"' } });
     }
     if (m === "POST" && p === "/api/messages") {
       const b = await body();

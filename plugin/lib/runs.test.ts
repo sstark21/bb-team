@@ -152,8 +152,9 @@ class FakeBb implements ThreadsPort {
   async upload(_p: string, _b: Uint8Array, name: string, mime: string) {
     return { type: "localFile", name, path: `attachments/${name}`, mimeType: mime };
   }
-  async projectHost() {
-    return { exists: true, hostId: "host_1", path: "/projects/p1" };
+  async projectHost(projectId: string) {
+    const name = projectId === "proj_2" ? "Velo UI" : "velo";
+    return { exists: true, hostId: "host_1", path: `/projects/${projectId}`, name };
   }
 }
 
@@ -195,7 +196,7 @@ afterEach(() => {
 /** Did the guest copy's hooks run in the turn being checked. */
 let guardArmed = true;
 
-function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string; links?: RunsDeps["links"] } = {}) {
+function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string; links?: RunsDeps["links"]; cfg?: Partial<LocalAgentConfig> } = {}) {
   return new Runs({
     links: opts.links,
     db: db as unknown as Db,
@@ -205,7 +206,7 @@ function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string
       prepare: async (key) => `/guests/${key}`,
       ready: () => true,
       find: async () => "",
-      attach: (_k, i, name) => `.team-attachments/${i}-${name}`,
+      attach: (_k, id, name) => `.team-attachments/${id}-${name}`,
       armed: () => guardArmed,
     },
     me: () => kot.member,
@@ -213,7 +214,7 @@ function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string
     directory: () => ({ members: room.members().map((m) => ({ id: m.id, name: m.name, revoked: !!m.revoked_at, online: true })), agents: room.agents() }),
     channelName: () => "general",
     agent: (id) => room.agent(id),
-    localAgent: (h) => (h === "kot-dev" ? cfg : null),
+    localAgent: (h) => (h === "kot-dev" ? { ...cfg, ...opts.cfg } : null),
     preset: async () => null,
     log: (k, t) => logs.push(`${k}: ${t}`),
     now: opts.now,
@@ -674,5 +675,75 @@ describe("provider failures, stalls, cancels (review round 3)", () => {
     expect(status(inv.id)).toBe("running");
     await makeRuns({ now: () => Date.now() + 25 * 3600_000 }).recover();
     expect(status(inv.id)).toBe("failed");
+  });
+});
+
+describe("several repositories", () => {
+  const two = { extra_projects: JSON.stringify(["proj_2"]) };
+  const threadsOf = () => [...bbFake.threads.values()];
+  const prompt = (i: number, n = 0) => JSON.stringify(threadsOf()[i]!.events.filter((e) => e.type === "client/turn/requested")[n]!.data.input);
+
+  test("the primary by default, the named one in its own thread, then the branch stays in it", async () => {
+    const runs = makeRuns({ cfg: two });
+    const root = (await vasyaClient.post({ channel: "general", text: "задача" })).message;
+    await runs.take(await call("@kot-dev начни", root.id));
+    expect(threadsOf()[0]!.project).toBe("proj_1");
+    expect(prompt(0)).toContain("velo");
+    await answer(runs, threadsOf()[0]!.id, "ок");
+    await runs.take(await call("@kot-dev теперь repo:velo-ui", root.id));
+    expect(threadsOf()).toHaveLength(2);
+    expect(threadsOf()[1]!.project).toBe("proj_2");
+    await answer(runs, threadsOf()[1]!.id, "ок");
+    await runs.take(await call("@kot-dev продолжай", root.id));
+    expect(threadsOf()).toHaveLength(2);
+    expect(prompt(1, 1)).toContain("продолжай");
+    await answer(runs, threadsOf()[1]!.id, "ок");
+    await runs.take(await call("@kot-dev вернись repo:velo.", root.id));
+    expect(threadsOf()).toHaveLength(2);
+    expect(prompt(0, 1)).toContain("вернись");
+  });
+
+  test("an unknown repository is refused by name; a guest copy is made from the chosen one", async () => {
+    const sources: string[] = [];
+    const runs = makeRuns({ cfg: two });
+    (runs as unknown as { d: RunsDeps }).d.guests.prepare = async (key, source) => (sources.push(source), `/guests/${key}`);
+    const bad = await call("@kot-dev repo:nope посмотри");
+    await runs.take(bad);
+    await until(() => status(bad.id) === "failed");
+    expect(room.invocation(bad.id)!.error).toContain("repo:velo-ui");
+    expect(sources).toHaveLength(0);
+    await runs.take(await call("@kot-dev repo:velo-ui посмотри"));
+    expect(sources).toEqual(["/projects/proj_2"]);
+  });
+});
+
+describe("files of the thread", () => {
+  test("a call gets the files of the whole thread, a follow-up only the new ones", async () => {
+    const runs = makeRuns();
+    const file = async (name: string) => (await vasyaClient.upload(new TextEncoder().encode(name), name, "text/plain")).file.id;
+    const root = (await vasyaClient.post({ channel: "general", text: "вот", file_ids: [await file("a.log")] })).message;
+    await vasyaClient.post({ channel: "general", text: "и ещё", root_id: root.id, file_ids: [await file("b@x.log")] });
+    await runs.take(await call("@kot-dev разбери", root.id));
+    const t = [...bbFake.threads.values()][0]!;
+    const input = (n: number) => t.events.filter((e) => e.type === "client/turn/requested")[n]!.data.input as { type: string; name?: string }[];
+    expect(input(0).slice(1).map((f) => f.type)).toEqual([]); // a guest reads them from its copy
+    expect(JSON.stringify(input(0)[0])).toContain("a.log");
+    expect(JSON.stringify(input(0)[0])).toContain(".team-attachments/");
+    await answer(runs, t.id, "ок");
+    await vasyaClient.post({ channel: "general", text: "новое", root_id: root.id, file_ids: [await file("c.log")] });
+    await runs.take(await call("@kot-dev ещё", root.id));
+    expect(JSON.stringify(input(1)[0])).toContain("-c.log");
+    expect(JSON.stringify(input(1)[0])).not.toContain("-a.log");
+  });
+
+  test("the owner's call gets them as attachments", async () => {
+    const runs = makeRuns();
+    const f = (await vasyaClient.upload(new TextEncoder().encode("x"), "note.txt", "text/plain")).file.id;
+    const root = (await vasyaClient.post({ channel: "general", text: "файл", file_ids: [f] })).message;
+    const inv = (await kotClient.post({ channel: "general", text: "@kot-dev прочитай", root_id: root.id })).invocations[0]!;
+    await runs.take(inv);
+    const t = [...bbFake.threads.values()][0]!;
+    const input = t.events.find((e) => e.type === "client/turn/requested")!.data.input as { type: string; name?: string }[];
+    expect(input.slice(1).map((x) => x.name)).toEqual(["note.txt"]);
   });
 });

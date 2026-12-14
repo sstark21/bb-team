@@ -25,15 +25,17 @@ import {
   type RawRoomEvent,
   type SharedSource,
   type Skip,
+  type Task,
+  type TaskAction,
 } from "../../plugin/lib/protocol";
 
 export { MAX_CHAIN_DEPTH, MAX_TEXT };
-export type { Agent, Channel, FileMeta, Invocation, InvocationStatus, Member, Message, Skip };
+export type { Agent, Channel, FileMeta, Invocation, InvocationStatus, Member, Message, Skip, Task };
 export type RoomEvent = RawRoomEvent;
 
-export const SERVER_VERSION = "0.5.0";
-/** 0.5: messages from integrations (author_kind "app") that older plugins cannot parse. */
-export const MIN_PLUGIN_VERSION = "0.5.0";
+export const SERVER_VERSION = "0.6.0";
+/** 0.6: guest calls run behind the guard of 0.6; older plugins run them in a worktree without it. */
+export const MIN_PLUGIN_VERSION = "0.6.0";
 /** Invocations of one agent per hour by people other than its owner. */
 export const GUEST_CALLS_PER_HOUR = 20;
 /** Invocations of one agent per hour by its owner: stops loops even if a guard is bypassed. */
@@ -81,6 +83,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS linear_routes (kind TEXT NOT NULL, key TEXT NOT NULL, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (kind, key))`,
   `CREATE TABLE IF NOT EXISTS shared_sources (kind TEXT NOT NULL, key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (kind, key))`,
   `CREATE TABLE IF NOT EXISTS webhook_deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS tasks (root_id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, status TEXT NOT NULL, assignee_id TEXT NOT NULL, agent_id TEXT, updated_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 ];
 // Columns added after the first release; each runs once.
 const ADDED_COLUMNS: [table: string, column: string, ddl: string][] = [
@@ -131,6 +134,8 @@ export class Room {
     this.integrationsChanged();
   }
   now: () => number = () => Date.now();
+  /** Whether anyone but the owner may call an agent (TEAM_GUEST_CALLS of the server). */
+  guestCalls = true;
 
   constructor(path: string) {
     this.db = new Database(path, { create: true, strict: true });
@@ -450,6 +455,7 @@ export class Room {
     if (!this.isActive(agent.owner_id)) return "хозяин агента отключён";
     const byOwner = author.kind === "member" && caller.id === agent.owner_id;
     if (agent.policy === "owner" && !byOwner) return "агент отвечает только хозяину";
+    if (!byOwner && !this.guestCalls) return "вызовы чужих агентов выключены администратором: позовите хозяина агента";
     if (parentDepth + 1 > MAX_CHAIN_DEPTH) return `цепочка агентов длиннее ${MAX_CHAIN_DEPTH}`;
     if (byOwner) {
       const n = (
@@ -665,7 +671,83 @@ export class Room {
     this.db.query(`UPDATE invocations SET status = ?, error = ?, updated_at = ? WHERE id = ?`).run(status, error?.slice(0, 2000) ?? null, this.now(), inv.id);
     const fresh = this.invocation(inv.id)!;
     this.emit("invocation.updated", { invocation: fresh });
+    if (status === "running") this.startTask(fresh);
     return fresh;
+  }
+
+  // ------------------------------------------------------------ tasks
+
+  task(rootId: number): Task | null {
+    return (this.db.query(`SELECT * FROM tasks WHERE root_id = ?`).get(rootId) as Task | null) ?? null;
+  }
+  /** The latest tasks of the room, newest first. */
+  tasks(limit = 500): Task[] {
+    return this.db.query(`SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(limit) as Task[];
+  }
+
+  private rootMessage(messageId: number): Message {
+    const m = this.message(messageId);
+    const root = m?.root_id ? this.message(m.root_id) : m;
+    if (!root) throw new RoomError(404, `no message ${messageId}`);
+    return root;
+  }
+
+  private saveTask(root: Message, patch: Pick<Task, "status" | "assignee_id" | "agent_id" | "updated_by">): Task {
+    const now = this.now();
+    this.db
+      .query(
+        `INSERT INTO tasks (root_id, channel_id, status, assignee_id, agent_id, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(root_id) DO UPDATE SET status = excluded.status, assignee_id = excluded.assignee_id, agent_id = excluded.agent_id, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+      )
+      .run(root.id, root.channel_id, patch.status, patch.assignee_id, patch.agent_id, patch.updated_by, now, now);
+    const task = this.task(root.id)!;
+    this.emit("task.updated", { root_id: root.id, task });
+    return task;
+  }
+
+  /**
+   * A person changes the status of a thread: take (it is mine), start, done, or
+   * drop (not a task any more). Taking or starting makes the caller the assignee.
+   */
+  setTask(caller: Member, messageId: number, action: TaskAction): Task | null {
+    const root = this.rootMessage(messageId);
+    const prev = this.task(root.id);
+    if (action === "drop") {
+      if (prev) {
+        this.db.query(`DELETE FROM tasks WHERE root_id = ?`).run(root.id);
+        this.emit("task.updated", { root_id: root.id, task: null });
+      }
+      return null;
+    }
+    if (action === "done") {
+      return this.saveTask(root, { status: "done", assignee_id: prev?.assignee_id ?? caller.id, agent_id: prev?.agent_id ?? null, updated_by: caller.id });
+    }
+    if (action !== "take" && action !== "start") throw new RoomError(400, "task action is take, start, done or drop");
+    return this.saveTask(root, { status: action === "take" ? "taken" : "in_progress", assignee_id: caller.id, agent_id: prev?.assignee_id === caller.id ? prev.agent_id : null, updated_by: caller.id });
+  }
+
+  /** The assignee's agent started working on a taken task. */
+  private startTask(inv: Invocation) {
+    const task = this.task(inv.root_id);
+    if (!task || task.status !== "taken" || task.assignee_id !== inv.owner_id) return;
+    const root = this.message(inv.root_id);
+    if (root) this.saveTask(root, { status: "in_progress", assignee_id: task.assignee_id, agent_id: inv.agent_id, updated_by: inv.owner_id });
+  }
+
+  /**
+   * «Отдать моему агенту»: the owner asks their agent to take the whole thread.
+   * It is an ordinary message with a mention, so everybody sees who asked, and
+   * the call runs as the owner's own.
+   */
+  assignAgent(caller: Member, messageId: number, handle: string): { message: Message; invocations: Invocation[]; task: Task } {
+    const root = this.rootMessage(messageId);
+    const agent = this.ownAgent(caller, handle);
+    const ch = this.channel(root.channel_id)!;
+    const why = this.refuseInvocation(agent, ch, { kind: "member", id: caller.id }, caller, 0);
+    if (why) throw new RoomError(409, why);
+    const taken = this.saveTask(root, { status: "taken", assignee_id: caller.id, agent_id: agent.id, updated_by: caller.id });
+    const res = this.postMessage(caller, { channel: ch.id, root_id: root.id, text: `@${agent.handle} возьми эту ветку в работу: переписка и файлы выше.` });
+    return { message: res.message, invocations: res.invocations, task: taken };
   }
 
   /** Calls of this owner that are taken but not finished. */

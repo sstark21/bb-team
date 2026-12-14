@@ -31,6 +31,8 @@ function Ci({ c }: { c: PageCardData }) {
 }
 
 export function LinkCard({ c }: { c: PageCardData }) {
+  // Without a Linear key the integration is off: the link in the text is enough.
+  if (c.kind === "linear" && c.status === "unconfigured") return null;
   if (c.status !== "ok")
     return (
       <div className="flex max-w-xl items-baseline gap-1.5 text-xs text-muted-foreground" title={c.error ?? undefined}>

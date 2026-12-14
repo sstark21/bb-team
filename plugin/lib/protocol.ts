@@ -67,6 +67,21 @@ export const invocationSchema = z.object({
   created_at: z.number(),
   updated_at: z.number(),
 });
+/** A channel thread that became a task. Set by people; a running call of the assignee's agent moves it to in_progress. */
+export const taskStatusSchema = z.enum(["taken", "in_progress", "done"]);
+export const taskSchema = z.object({
+  root_id: z.number(),
+  channel_id: z.string(),
+  status: taskStatusSchema,
+  assignee_id: z.string(),
+  /** The assignee's agent the thread was given to, if any. */
+  agent_id: z.string().nullable(),
+  updated_by: z.string(),
+  created_at: z.number(),
+  updated_at: z.number(),
+});
+export const TASK_ACTIONS = ["take", "start", "done", "drop"] as const;
+export type TaskAction = (typeof TASK_ACTIONS)[number];
 export const serverInfoSchema = z.object({ version: z.string(), minPluginVersion: z.string(), instance: z.string().optional() });
 
 /**
@@ -81,6 +96,8 @@ export const sharedSourceSchema = z.object({ kind: z.enum(["github", "linear"]),
 export const integrationsSchema = z.object({ linear_routes: z.array(linearRouteSchema), shared: z.array(sharedSourceSchema), linear_webhook: z.boolean() });
 export const EMPTY_INTEGRATIONS: Integrations = { linear_routes: [], shared: [], linear_webhook: false };
 
+export type Task = z.infer<typeof taskSchema>;
+export type TaskStatus = z.infer<typeof taskStatusSchema>;
 export type Member = z.infer<typeof memberSchema>;
 export type MemberRow = z.infer<typeof memberRowSchema>;
 export type Agent = z.infer<typeof agentSchema>;
@@ -105,6 +122,7 @@ export const roomEventSchema = z.discriminatedUnion("type", [
   z.object({ id: z.number(), type: z.literal("agent.updated"), created_at: z.number(), payload: z.object({ agent: agentSchema }) }),
   z.object({ id: z.number(), type: z.literal("channel.updated"), created_at: z.number(), payload: z.object({ channel: channelSchema }) }),
   z.object({ id: z.number(), type: z.literal("member.updated"), created_at: z.number(), payload: z.object({ member: memberSchema }) }),
+  z.object({ id: z.number(), type: z.literal("task.updated"), created_at: z.number(), payload: z.object({ root_id: z.number(), task: taskSchema.nullable() }) }),
   z.object({ id: z.number(), type: z.literal("integrations.updated"), created_at: z.number(), payload: z.object({ integrations: integrationsSchema }) }),
 ]);
 export type RoomEvent = z.infer<typeof roomEventSchema>;
@@ -120,6 +138,8 @@ export const roomStateSchema = z.object({
   agents: z.array(agentSchema),
   /** Missing on servers before 0.5. */
   integrations: integrationsSchema.optional(),
+  /** Missing on servers before 0.6. */
+  tasks: z.array(taskSchema).optional(),
   last_event_id: z.number(),
 });
 export type RoomState = z.infer<typeof roomStateSchema>;

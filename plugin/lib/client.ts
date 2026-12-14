@@ -14,6 +14,8 @@ import {
   roomEventSchema,
   roomStateSchema,
   serverInfoSchema,
+  taskSchema,
+  type TaskAction,
   type InvocationStatus,
   type Invocation,
   type Member,
@@ -40,7 +42,9 @@ export class RoomHttpError extends Error {
 const meResult = z.object({ me: memberSchema, server: serverInfoSchema });
 const eventsResult = z.object({ events: z.array(z.unknown()), more: z.boolean(), last_event_id: z.number(), instance: z.string().optional() });
 const messagesResult = z.object({ messages: z.array(messageSchema) });
-const threadResult = z.object({ messages: z.array(messageSchema), invocations: z.array(invocationSchema) });
+const threadResult = z.object({ messages: z.array(messageSchema), invocations: z.array(invocationSchema), task: taskSchema.nullable().optional() });
+const taskResult = z.object({ task: taskSchema.nullable() });
+const assignResult = z.object({ message: messageSchema, invocations: z.array(invocationSchema), task: taskSchema });
 const invocationsResult = z.object({ invocations: z.array(invocationSchema) });
 const claimResult = z.object({ invocation: invocationSchema, claimed: z.boolean() });
 
@@ -104,6 +108,14 @@ export class RoomClient {
   }
   thread(rootId: number) {
     return this.call(threadResult, "GET", `/api/threads/${rootId}`);
+  }
+  /** A person changes the task status of a thread (any message of it). */
+  setTask(messageId: number, action: TaskAction) {
+    return this.call(taskResult, "POST", `/api/threads/${messageId}/task`, { action });
+  }
+  /** The owner gives the whole thread to their agent. */
+  assignAgent(messageId: number, handle: string) {
+    return this.call(assignResult, "POST", `/api/threads/${messageId}/assign`, { agent: handle });
   }
   post(input: PostInput) {
     // every message of this plugin leaves through here: answers, notes, the CLI and the page
