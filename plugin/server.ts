@@ -206,7 +206,7 @@ const cliPath = process.env.BB_CLI || "bb";
 type PresetDef = Preset & { label: string };
 function loadPresets(): Promise<Record<string, PresetDef>> {
   return new Promise((ok) =>
-    execFile(cliPath, ["presets", "list", "--json"], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+    execFile(cliPath, ["presets", "list", "--json"], { timeout: 8_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
       if (error) return ok({}); // the presets plugin is optional
       try {
         ok(JSON.parse(stdout) as Record<string, PresetDef>);
