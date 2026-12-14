@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # team-admin: run on the host next to compose.yml. Members, channels, backups.
+#   team-admin invite <name>...            new members: a ready message with token and install commands for each
 #   team-admin member add <name> [--env]   new member; prints TEAM_URL/TEAM_TOKEN once
 #   team-admin member list | revoke <name> | rotate <name> [--env]
 #   team-admin channel add <name> [topic] | channel list

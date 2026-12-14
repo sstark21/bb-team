@@ -3,6 +3,7 @@
 //
 //   member add <name> [--admin] [--env]   new member; prints the token once (--env: TEAM_URL/TEAM_TOKEN dotenv)
 //   member list
+//   invite <name>...                      new members; prints for each a message with the token and the install commands
 //   member revoke <name>                  token stops working at once, live sockets close within 2 s
 //   member rotate <name> [--env]          new token, old one stops working
 //   channel add <name> [topic]
@@ -39,8 +40,29 @@ const printToken = (name: string, token: string) => {
   else console.log(`member ${name}\nTEAM_URL=${publicUrl}\nTEAM_TOKEN=${token}\n(shown once; pass it to the person privately)`);
 };
 
+/** What the person pastes into their terminal: the plugin comes from this server, no GitHub access needed. */
+const invitation = (name: string, token: string) =>
+  [
+    `===== ${name}: переслать только этому человеку, токен личный =====`,
+    "Командный чат в bb. Выполни в терминале:",
+    "",
+    `mkdir -p ~/.bb/plugins/team && (umask 077; printf 'TEAM_URL=%s\\nTEAM_TOKEN=%s\\n' '${publicUrl}' '${token}' > ~/.bb/plugins/team/team.env)`,
+    "",
+    '. ~/.bb/plugins/team/team.env && mkdir -p ~/.bb/team-plugin && curl -fsS -H "Authorization: Bearer $TEAM_TOKEN" "$TEAM_URL/api/plugin.tar.gz" | tar -xzf - -C ~/.bb/team-plugin && bb plugin install ~/.bb/team-plugin/plugin --yes',
+    "",
+    "bb team status",
+    "",
+    `Должно быть «connection: online» и «me: @${name}». В bb слева появится страница «Команда».`,
+    "",
+  ].join("\n");
+
 try {
-  if (area === "member" && cmd === "add" && pos[0]) {
+  if (area === "invite" && cmd) {
+    for (const name of [cmd, ...pos]) {
+      const { member, token } = room.addMember(name);
+      console.log(invitation(member.name, token));
+    }
+  } else if (area === "member" && cmd === "add" && pos[0]) {
     const { member, token } = room.addMember(pos[0], { admin: flag("--admin") });
     printToken(member.name, token);
   } else if (area === "member" && cmd === "list") {
@@ -94,7 +116,7 @@ try {
     console.log(`${r.db}\nfiles copied: ${r.filesCopied}, pruned: ${r.pruned.join(", ") || "-"}`);
   } else {
     console.log(
-      "usage: team-admin member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup\n" +
+      "usage: team-admin invite <name>... | member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup\n" +
         "       team-admin linear route|unroute team|project <key> [channel] | linear status | share|unshare github|linear <key> | shares",
     );
     process.exitCode = area ? 1 : 0;
