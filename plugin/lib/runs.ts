@@ -169,6 +169,17 @@ export class Runs {
   activeOn(threadId: string): RunRow | null {
     return (this.d.db.prepare(`SELECT * FROM runs WHERE thread_id = ? AND status = 'running' ORDER BY created_at LIMIT 1`).get(threadId) as RunRow | undefined) ?? null;
   }
+  /**
+   * Why the plugin must not be replaced now (a self-update waits): a call being
+   * claimed or started, an agent turn in progress, an answer being posted. A turn
+   * waiting for the owner's approval does not count: it may wait for days.
+   */
+  busy(): string | null {
+    if (this.claiming.size || this.chains.size) return "запускается вызов агента";
+    const r = this.d.db.prepare(`SELECT status FROM runs WHERE status IN ('starting', 'replying') OR (status = 'running' AND needs_owner = 0) LIMIT 1`).get() as { status: RunStatus } | undefined;
+    if (!r) return null;
+    return r.status === "replying" ? "агент отправляет ответ" : r.status === "starting" ? "запускается вызов агента" : "агент работает над вызовом";
+  }
   recent(limit = 10): RunRow[] {
     return this.d.db.prepare(`SELECT * FROM runs ORDER BY created_at DESC LIMIT ?`).all(limit) as RunRow[];
   }

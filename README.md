@@ -16,7 +16,7 @@
 | Папка | Что внутри |
 |---|---|
 | `server/` | `src/room.ts` (правила и база), `src/http.ts` (REST, WebSocket, вебхук Linear), `src/linear.ts` (подпись и разбор вебхука Linear), `src/admin.ts` (CLI админа), `src/backup.ts`, `Dockerfile` (контекст сборки — корень репозитория), тесты |
-| `plugin/` | плагин bb `team`: `server.ts` (подключение, синхронизация, RPC), `lib/protocol.ts` (типы и схемы протокола, общие с сервером), `lib/client.ts` (клиент комнаты), `lib/runs.ts` (жизненный цикл вызова агента), `lib/agent.ts` (безопасный режим, пакет контекста, чистка секретов), `lib/guest.ts` и `guard/guard.cjs` (копия и запреты гостевого вызова), `lib/refs.ts` (ссылки GitHub и Linear в тексте), `lib/unfurl.ts` (карточки, кэш, что получает агент), `lib/issue.ts` (задача Linear из сообщения), `lib/cli.ts` (`bb team`), `app.tsx` и `ui/` (страница), навык `skills/team` |
+| `plugin/` | плагин bb `team`: `server.ts` (подключение, синхронизация, RPC), `lib/protocol.ts` (типы и схемы протокола, общие с сервером), `lib/client.ts` (клиент комнаты), `lib/runs.ts` (жизненный цикл вызова агента), `lib/agent.ts` (безопасный режим, пакет контекста, чистка секретов), `lib/guest.ts` и `guard/guard.cjs` (копия и запреты гостевого вызова), `lib/refs.ts` (ссылки GitHub и Linear в тексте), `lib/unfurl.ts` (карточки, кэш, что получает агент), `lib/issue.ts` (задача Linear из сообщения), `lib/cli.ts` (`bb team`), `lib/update.ts` (самообновление до версии сервера), `app.tsx` и `ui/` (страница), навык `skills/team` |
 | `deploy/` | `compose.yml` (комната и cloudflared), `team-admin`, `deploy.sh`, `tunnel/config.yml.example` |
 | `test/e2e/member.ts` | второй участник без bb для сквозной проверки |
 
@@ -124,6 +124,19 @@ TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 3. Участники: `ssh projects /srv/bb-team/deploy/team-admin member add <имя>` печатает `TEAM_URL` и `TEAM_TOKEN` один раз.
 4. Linear (по желанию): `LINEAR_WEBHOOK_SECRET` в `deploy/.env`, `team-admin linear route team <KEY> general`; общие репозитории — `team-admin share github <owner/repo>`.
 
+### Обновление плагина
+
+Участники обновляются до версии, которую раздаёт сервер (`pluginVersion` в информации сервера, версия `plugin/package.json` его архива), а не до свежего `main`: деплой сервера и есть выпуск плагина. Код — `plugin/lib/update.ts`.
+
+- **Как обновляется** зависит от источника установки (`bb plugin source team`):
+  - путь вне git-чекаута (архив с сервера, как `~/.bb/team-plugin/plugin`): плагин скачивает архив комнаты в `~/.bb/team-plugin/releases/<версия>-<время>/` и переустанавливается оттуда. bb переносит установку с пути на путь, сохраняя настройки и данные; хранятся текущий и предыдущий релиз;
+  - git (`…bb-team.git@main`): `bb plugin update team`, только если версия в `main` не новее версии сервера, иначе ждёт деплоя. Перевести git-установку на путь и обратно можно только удалением плагина, а удаление стирает его данные (место, очередь вызовов), поэтому источник не меняется;
+  - путь внутри git-чекаута (dev, установка владельца): не трогается, на странице подсказка «git pull, bb plugin reload team».
+- **Когда.** Сервер сообщает версию при подключении, плагин проверяет раз в минуту (git-репозиторий — раз в 6 часов). Автообновление включено по умолчанию и ждёт, пока идёт отправка, запуск вызова, работа агента или ответ в канал; вызов, ждущий подтверждения хозяина, не мешает. Версию, которая не встала, автоматически не повторяет.
+- **Где видно.** На странице «Команда»: строка «Доступна версия X» с кнопкой «Обновить», результат («Плагин обновлён: A → B» или причина ошибки), внизу слева версия и галка «обновлять автоматически». В CLI: `bb team update [--check] [--now] [--auto on|off]`.
+- **Сбой.** Если новая версия не запустилась, bb оставляет прежнюю, а плагин показывает ошибку из bb (подробности в `bb plugin logs team`).
+- Сервер до 0.6.1 версию не сообщает: плагин ничего не предлагает.
+
 С 0.6.0 сервер ждёт плагин 0.6.0: старые показывают «обновите плагин», а вызовы не от хозяина им не отдаются.
 
 Восстановление: `docker compose stop team`, скопировать `backups/team-<дата>.sqlite` в `data/team.sqlite` (удалить `data/team.sqlite-wal` и `-shm`), `docker compose start team`. Плагины сами перечитают всё по новому id экземпляра.
@@ -133,7 +146,7 @@ TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 ## Подключить коллегу
 
 1. Админ: `ssh projects /srv/bb-team/deploy/team-admin member add <имя>` → передать адрес и токен лично.
-2. Проще всего `ssh projects /srv/bb-team/deploy/team-admin invite <имя>`: печатает готовое сообщение с токеном и командами. Плагин ставится из публичного git-репозитория (`bb plugin install git:https://github.com/sstark21/bb-team.git@main --subdirectory plugin --yes`): bb сам ставит зависимости, сервер для этого не нужен. Обновление: `bb plugin update team`. Запасной путь без GitHub — архив с сервера (см. «Плагин с сервера»).
+2. Проще всего `ssh projects /srv/bb-team/deploy/team-admin invite <имя>`: печатает готовое сообщение с токеном и командами. Плагин ставится из публичного git-репозитория (`bb plugin install git:https://github.com/sstark21/bb-team.git@main --subdirectory plugin --yes`): bb сам ставит зависимости, сервер для этого не нужен. Дальше плагин обновляется сам (см. «Обновление плагина»). Запасной путь без GitHub — архив с сервера (см. «Плагин с сервера»).
 3. Вводит адрес и токен: `bb secret request TEAM_URL TEAM_TOKEN --purpose "Командный чат" --write-env ~/.bb/plugins/team/team.env`, затем `bb plugin reload team`.
 4. Проверяет: `bb team status` → `connection: online`. Страница «Команда» в левой панели.
 5. По желанию — свои ключи GitHub и Linear для карточек и задач (раздел «GitHub и Linear»).

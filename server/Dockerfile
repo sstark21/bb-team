@@ -6,6 +6,8 @@ COPY server/package.json server/bun.lock ./
 RUN bun install --production --frozen-lockfile
 COPY server/src ./server/src
 COPY plugin/lib/protocol.ts ./plugin/lib/protocol.ts
+# its version is the one members update to (server info: pluginVersion)
+COPY plugin/package.json ./plugin/package.json
 # the plugin's sources plus its production dependencies (zod), served to members at
 # GET /api/plugin.tar.gz (.dockerignore drops node_modules and dist). bb plugin install
 # does not install dependencies of a path install, so they ship in the archive.

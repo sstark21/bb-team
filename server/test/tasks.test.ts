@@ -1,10 +1,10 @@
 // Tasks on channel threads, "give to my agent", the guest switch and the plugin archive.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startServer, type RoomServer } from "../src/http";
+import { servedPluginVersion, startServer, type RoomServer } from "../src/http";
 import { Room } from "../src/room";
 
 const dir = mkdtempSync(join(tmpdir(), "team-tasks-"));
@@ -111,6 +111,29 @@ describe("plugin archive", () => {
     // production dependencies ship in the archive (bb does not install them for a path install); dev ones and secrets do not
     expect(list).toContain("plugin/node_modules/zod/package.json");
     expect(list.some((f) => f.includes("node_modules/typescript") || f.includes("node_modules/@get-bb") || f.endsWith(".env"))).toBe(false);
+  });
+
+  test("the server names the version of the plugin it serves: the one members update to", async () => {
+    const served = (JSON.parse(readFileSync(join(import.meta.dir, "..", "..", "plugin", "package.json"), "utf8")) as { version: string }).version;
+    const me = (await (await call(vasya, "GET", "/api/me")).json()) as { server: { pluginVersion: string | null } };
+    expect(me.server.pluginVersion).toBe(served);
+    const st = (await (await call(vasya, "GET", "/api/state")).json()) as { server: { pluginVersion: string | null } };
+    expect(st.server.pluginVersion).toBe(served);
+    // the archive inside the image carries the same package.json
+    const file = join(dir, "v.tar.gz");
+    writeFileSync(file, new Uint8Array(await (await call(vasya, "GET", "/api/plugin.tar.gz")).arrayBuffer()));
+    expect(JSON.parse(execFileSync("tar", ["-xzOf", file, "plugin/package.json"]).toString()).version).toBe(served);
+  });
+
+  test("no archive to serve, or a package.json without a release version: no recommendation", () => {
+    const root = join(dir, "fake");
+    mkdirSync(join(root, "plugin"), { recursive: true });
+    writeFileSync(join(root, "plugin", "package.json"), JSON.stringify({ version: "9.9.9" }));
+    expect(servedPluginVersion(root)).toBeNull(); // neither team-plugin.tar.gz nor plugin/server.ts
+    writeFileSync(join(root, "team-plugin.tar.gz"), "");
+    expect(servedPluginVersion(root)).toBe("9.9.9");
+    writeFileSync(join(root, "plugin", "package.json"), JSON.stringify({ version: "main" }));
+    expect(servedPluginVersion(root)).toBeNull();
   });
 });
 

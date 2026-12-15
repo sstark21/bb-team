@@ -486,6 +486,24 @@ describe("waiting for the owner", () => {
   });
 });
 
+describe("self-update waits", () => {
+  test("busy while a call runs; a turn waiting for the owner does not hold the update; free once answered", async () => {
+    const runs = makeRuns();
+    expect(runs.busy()).toBeNull();
+    const inv = await call("@kot-dev посмотри");
+    await runs.take(inv);
+    const t = runs.run(inv.id)!.thread_id!;
+    expect(runs.busy()).toBe("агент работает над вызовом");
+    bbFake.threads.get(t)!.pending = 1;
+    await runs.check(t);
+    expect(runs.busy()).toBeNull();
+    bbFake.threads.get(t)!.pending = 0;
+    await runs.check(t);
+    await answer(runs, t, "готово");
+    expect(runs.busy()).toBeNull();
+  });
+});
+
 describe("delivery", () => {
   test("a lost response to the final post does not double the answer", async () => {
     let lose = 1;
