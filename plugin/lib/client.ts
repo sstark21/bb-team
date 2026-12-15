@@ -165,6 +165,19 @@ export class RoomClient {
   }
 }
 
+/**
+ * Read every event after the cursor, page by page, and hand each to `apply` (which advances the
+ * cursor). `apply` must ignore ids it has seen; the cursor is re-read before each page.
+ */
+export async function pullEvents(room: Pick<RoomClient, "events">, cursor: () => number, apply: (e: RoomEvent) => Promise<void>, page = 500) {
+  for (let more = true; more; ) {
+    const r = await room.events(cursor(), page);
+    for (const e of r.events) await apply(e);
+    // more=true with nothing returned cannot move the cursor: stop instead of looping forever
+    more = r.more && r.events.length > 0;
+  }
+}
+
 /** What the run lifecycle needs from the room; RoomClient implements it, tests wrap it. */
 export type RoomPort = Pick<RoomClient, "claim" | "setStatus" | "post" | "thread" | "download" | "invocations" | "openInvocations">;
 
@@ -207,6 +220,15 @@ const wsMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("pong") }),
 ]);
 
+/** The server pings every 30 s; this long without any frame means the socket is dead (no close frame came). */
+const DEFAULT_STALE_MS = 90_000;
+/** How often the watchdog looks, at most (it looks more often when staleMs is short). */
+const WATCHDOG_MAX_TICK_MS = 10_000;
+/** ...and at least this often, so a tiny staleMs in tests cannot spin. */
+const WATCHDOG_MIN_TICK_MS = 50;
+/** WebSocket close code (4000-4999 are for applications) we use when we drop a silent socket. */
+const CLOSE_SILENT = 4000;
+
 export function wsUrl(httpUrl: string) {
   return `${httpUrl.replace(/\/+$/, "").replace(/^http/, "ws")}/api/ws`;
 }
@@ -222,7 +244,7 @@ export class RoomConnection {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private lastFrame = Date.now();
-  private watch: ReturnType<typeof setInterval> | null = null;
+  private watchTimer: ReturnType<typeof setInterval> | null = null;
   status: ConnectionStatus = { state: "connecting", error: null, since: Date.now() };
 
   constructor(
@@ -242,10 +264,7 @@ export class RoomConnection {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.unwatch();
-    const ws = this.ws;
-    this.ws = null;
-    ws?.close(1000, "stop");
+    this.dropSocket(this.ws);
     this.setStatus("stopped", null);
   }
 
@@ -259,32 +278,51 @@ export class RoomConnection {
     this.h.onStatus?.(this.status);
   }
 
-  private unwatch() {
-    if (this.watch) clearInterval(this.watch);
-    this.watch = null;
+  private stopWatchdog() {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
+  }
+
+  /** Forget a socket and close it; no further callbacks of it are handled. */
+  private dropSocket(ws: WsLike | null, code = 1000, reason = "stop") {
+    this.stopWatchdog();
+    if (this.ws === ws) this.ws = null;
+    if (!ws) return;
+    ws.onclose = ws.onmessage = ws.onerror = null;
+    try {
+      ws.close(code, reason);
+    } catch {
+      /* already dead */
+    }
   }
 
   /**
    * A network that drops without a close frame (sleep, Wi-Fi switch) leaves the socket
-   * "open" forever: no events arrive, yet the status says online. The server pings every
-   * 30 s, so silence longer than staleMs means the socket is dead.
+   * "open" forever: no events arrive, yet the status says online. Silence longer than
+   * staleMs means the socket is dead.
    */
   private watchdog(ws: WsLike) {
-    this.unwatch();
-    const stale = this.h.staleMs ?? 90_000;
+    this.stopWatchdog();
+    const stale = this.h.staleMs ?? DEFAULT_STALE_MS;
     this.lastFrame = Date.now();
-    this.watch = setInterval(() => {
-      if (this.ws !== ws || Date.now() - this.lastFrame <= stale) return;
-      this.unwatch();
-      this.ws = null;
-      ws.onclose = ws.onmessage = ws.onerror = null;
-      try {
-        ws.close(4000, "silent");
-      } catch {
-        /* already dead */
-      }
-      this.retry(`no data from the server for ${Math.round(stale / 1000)} s`);
-    }, Math.max(50, Math.min(stale / 3, 10_000)));
+    this.watchTimer = setInterval(
+      () => {
+        if (this.ws !== ws || Date.now() - this.lastFrame <= stale) return;
+        this.dropSocket(ws, CLOSE_SILENT, "silent");
+        this.retry(`no data from the server for ${Math.round(stale / 1000)} s`);
+      },
+      Math.max(WATCHDOG_MIN_TICK_MS, Math.min(stale / 3, WATCHDOG_MAX_TICK_MS)),
+    );
+  }
+
+  /** Run fn after every message received so far has been handled, and before the next ones (same order as events). */
+  run<T>(fn: () => T | Promise<T>): Promise<T> {
+    const result = this.queue.then(fn);
+    this.queue = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
   }
 
   private enqueue(fn: () => void | Promise<void>) {
@@ -343,8 +381,7 @@ export class RoomConnection {
     };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
-      this.ws = null;
-      this.unwatch();
+      this.dropSocket(ws);
       if (ev.code === 4001) {
         // unauthorized, revoked or rotated: retrying fast would only hammer the server
         this.retry(`server closed the connection: ${ev.reason || "unauthorized"}`, 60_000);

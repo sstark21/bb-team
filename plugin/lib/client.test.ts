@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
-import { RoomClient, RoomConnection, RoomHttpError, type Invocation, type RoomEvent } from "./client";
+import { pullEvents, RoomClient, RoomConnection, RoomHttpError, type Invocation, type RoomEvent } from "./client";
 
 let dir: string;
 let room: Room;
@@ -137,4 +137,34 @@ test("a socket that goes silent (half-open, no close frame) is dropped and reope
   expect(SilentWs.all[0]!.closed).toBe(true);
   expect(JSON.parse(SilentWs.all[1]!.sent[0]!).since).toBe(7);
   conn.stop();
+});
+
+test("catch-up reads every page (>500 missed events) and applies each event once, even next to the live queue", async () => {
+  const total = 1234;
+  const all = Array.from({ length: total }, (_, i) => ({ id: i + 1 }) as unknown as RoomEvent);
+  const fake = {
+    events: async (since: number, limit = 500) => {
+      await Bun.sleep(1); // lets a live handler interleave
+      const events = all.filter((e) => e.id > since).slice(0, limit);
+      return { events, more: all.some((e) => e.id > since + events.length), last_event_id: total };
+    },
+  };
+  let cursor = 0;
+  const applied: number[] = [];
+  // like applyEvent: skip what the cursor has passed, then advance it
+  const apply = async (e: RoomEvent) => {
+    if (e.id <= cursor) return;
+    applied.push(e.id);
+    await Bun.sleep(0);
+    cursor = e.id;
+  };
+  // a connection whose queue also delivers live events 1..700 while catch-up runs
+  const conn = new RoomConnection("http://127.0.0.1:1", "tm_x", { cursor: () => cursor, onEvent: apply, onInvocations: () => {} }, class {} as never);
+  const live = conn.run(async () => {
+    for (const e of all.slice(0, 700)) await apply(e);
+  });
+  const caught = conn.run(() => pullEvents(fake, () => cursor, apply, 500));
+  await Promise.all([live, caught]);
+  expect(cursor).toBe(total);
+  expect(applied).toEqual(all.map((e) => e.id)); // each once, in order, cursor never moved back
 });

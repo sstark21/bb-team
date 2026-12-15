@@ -7,6 +7,7 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
   const [text, setText] = useState("");
   const [files, setFiles] = useState<PendingFile[]>([]);
   const [busy, setBusy] = useState(false);
+  const [canRetry, setCanRetry] = useState(false); // the last send failed for a reason that may pass
   const [note, setNote] = useState<{ text: string; bad: boolean } | null>(null);
   const [menu, setMenu] = useState<{ query: string; start: number; index: number } | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
@@ -64,10 +65,13 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
     setNote({ text: `создана ${r.identifier}`, bad: false });
   };
 
+  const sendLabel = busy ? "…" : canRetry ? "Повторить" : "Отправить";
+
   const send = async () => {
     if (busy || (!text.trim() && !files.length)) return;
     setBusy(true);
     setNote(null);
+    setCanRetry(false);
     try {
       const cmd = text.trim().match(/^\/linear(?:\s+([\s\S]*))?$/);
       if (cmd && !files.length) {
@@ -75,6 +79,12 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
         return;
       }
       const r = await rpc.call("post", { channel, text, rootId, files: files.map(({ name, mime, dataBase64 }) => ({ name, mime, dataBase64 })) });
+      if (r.error) {
+        // not sent, may pass: the text stays, the button offers a retry
+        setNote({ text: r.error, bad: true });
+        setCanRetry(!!r.retryable);
+        return;
+      }
       setText("");
       setFiles([]);
       const parts = [...(r.invoked.length ? [`вызваны: ${r.invoked.map((h) => `@${h}`).join(", ")}`] : []), ...r.skipped.map((s) => `@${s.handle} не вызван: ${s.reason}`)];
@@ -162,7 +172,7 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
           className="max-h-48 min-h-[1.75rem] flex-1 resize-none bg-transparent py-1 text-sm outline-none placeholder:text-muted-foreground"
         />
         <button type="button" className={btnPrimary} onClick={() => void send()} disabled={disabled || busy || (!text.trim() && !files.length)}>
-          {busy ? "…" : note?.bad && (text.trim() || files.length) ? "Повторить" : "Отправить"}
+          {sendLabel}
         </button>
       </div>
       {note ? <div className={`mt-1 text-xs ${note.bad ? "text-destructive" : "text-muted-foreground"}`}>{note.text}</div> : null}
