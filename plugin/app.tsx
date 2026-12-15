@@ -8,6 +8,7 @@ import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plu
 import type { TeamState, rpcContract } from "./server";
 import { AgentsPanel } from "./ui/agents";
 import { btn, errText, type Mentionable } from "./ui/common";
+import { CallWindow, StartCallButton } from "./ui/calls";
 import { Composer } from "./ui/composer";
 import { Feed } from "./ui/feed";
 import { ThreadPanel } from "./ui/thread";
@@ -97,6 +98,7 @@ function TeamPage({ subPath }: { subPath: string }) {
 
   return (
     <div className="flex h-full min-h-0">
+      <CallWindow />
       <aside className="flex w-56 shrink-0 flex-col gap-4 overflow-y-auto border-r border-border p-2 pt-3">
         <Section title="Каналы">
           {data.channels.map((c) => (
@@ -145,6 +147,7 @@ function TeamPage({ subPath }: { subPath: string }) {
             <div className="text-sm font-semibold"># {data.channel}</div>
             {ch?.topic ? <div className="truncate text-xs text-muted-foreground">{ch.topic}</div> : null}
             <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+              <StartCallButton rpc={rpc} channel={data.channel} disabled={disabled} />
               <span className={`size-2 rounded-full ${conn.state === "online" ? "bg-green-500" : conn.state === "connecting" ? "bg-yellow-500" : "bg-red-500"}`} />
               {conn.state === "online" ? `в сети как @${data.me?.name}` : conn.state === "connecting" ? "подключаюсь…" : `нет связи${conn.error ? `: ${conn.error}` : ""}`}
               {conn.state !== "online" ? (
@@ -156,7 +159,7 @@ function TeamPage({ subPath }: { subPath: string }) {
           </div>
           <UpdateBanner update={data.update} upgradeNeeded={data.upgradeNeeded} minVersion={data.server?.minPluginVersion ?? null} rpc={rpc} reload={load} />
           <div className="min-h-0 flex-1 overflow-y-auto px-2">
-            <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} tasks={data.tasks} agents={myAgents} linear={data.linear} meId={data.me?.id} />
+            <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} tasks={data.tasks} calls={data.calls} agents={myAgents} linear={data.linear} meId={data.me?.id} />
           </div>
           <Composer rpc={rpc} channel={data.channel} rootId={null} mentionables={mentionables} disabled={disabled} placeholder={`Написать в #${data.channel}… (@ — упомянуть человека или агента)`} />
         </main>

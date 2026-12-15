@@ -93,6 +93,24 @@ export const taskSchema = z.object({
   created_at: z.number(),
   updated_at: z.number(),
 });
+/**
+ * A call held by a root message of a channel. `url` is set for meet.jit.si rooms; a JaaS room
+ * is joined through the server (POST /api/calls/:id/join). `active`: member ids in the call now,
+ * `participants`: everyone who was in it.
+ */
+export const callSchema = z.object({
+  id: z.string(),
+  channel_id: z.string(),
+  root_id: z.number(),
+  provider: z.enum(["meet", "jaas"]),
+  url: z.string().nullable(),
+  started_by: z.string(),
+  started_at: z.number(),
+  ended_at: z.number().nullable(),
+  active: z.array(z.string()),
+  participants: z.array(z.string()),
+});
+export type Call = z.infer<typeof callSchema>;
 export const TASK_ACTIONS = ["take", "start", "done", "drop"] as const;
 export type TaskAction = (typeof TASK_ACTIONS)[number];
 /**
@@ -141,6 +159,7 @@ export const roomEventSchema = z.discriminatedUnion("type", [
   z.object({ id: z.number(), type: z.literal("channel.updated"), created_at: z.number(), payload: z.object({ channel: channelSchema }) }),
   z.object({ id: z.number(), type: z.literal("member.updated"), created_at: z.number(), payload: z.object({ member: memberSchema }) }),
   z.object({ id: z.number(), type: z.literal("task.updated"), created_at: z.number(), payload: z.object({ root_id: z.number(), task: taskSchema.nullable() }) }),
+  z.object({ id: z.number(), type: z.literal("call.updated"), created_at: z.number(), payload: z.object({ call: callSchema }) }),
   z.object({ id: z.number(), type: z.literal("integrations.updated"), created_at: z.number(), payload: z.object({ integrations: integrationsSchema }) }),
 ]);
 export type RoomEvent = z.infer<typeof roomEventSchema>;
@@ -158,6 +177,8 @@ export const roomStateSchema = z.object({
   integrations: integrationsSchema.optional(),
   /** Missing on servers before 0.6. */
   tasks: z.array(taskSchema).optional(),
+  /** Missing on servers before 0.7. */
+  calls: z.array(callSchema).optional(),
   last_event_id: z.number(),
 });
 export type RoomState = z.infer<typeof roomStateSchema>;

@@ -24,9 +24,12 @@ import pkg from "./package.json";
 import { authorName, extraProjects, repoOfKey, mentionsMember, runMode, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
 import { teamCli } from "./lib/cli";
 import { guestCopies } from "./lib/guest";
-import { MIGRATIONS, reloadMirror, upsertInvocation as mirrorInvocation, upsertMessage as mirrorMessage, upsertTask as mirrorTask } from "./lib/mirror";
+import { MIGRATIONS, reloadMirror, upsertInvocation as mirrorInvocation, upsertMessage as mirrorMessage, upsertTask as mirrorTask, upsertCall as mirrorCall } from "./lib/mirror";
+import { callTaskText, transcribe, transcriptPost } from "./lib/calls";
 import {
   agentSchema,
+  callSchema,
+  type Call,
   channelSchema,
   invocationSchema,
   MAX_FILE_BYTES,
@@ -139,6 +142,9 @@ export const pageTaskSchema = z.object({
   mine: z.boolean(),
   agent: z.string().nullable(),
 });
+/** A call as the page shows it: member ids resolved to names. */
+export const pageCallSchema = callSchema.pick({ root_id: true, provider: true, url: true, started_at: true, ended_at: true }).extend({ active: z.array(z.string()), participants: z.array(z.string()) });
+export type PageCall = z.infer<typeof pageCallSchema>;
 export const teamStateSchema = z.object({
   configured: z.boolean(),
   url: z.string().nullable(),
@@ -154,6 +160,7 @@ export const teamStateSchema = z.object({
   invocations: z.array(pageInvocationSchema),
   cards: cardsSchema,
   tasks: z.array(pageTaskSchema),
+  calls: z.array(pageCallSchema),
   /** Whether this person can turn a message into a Linear issue (has LINEAR_API_KEY). */
   linear: z.boolean(),
   /** Self-update: the version the room serves, the button, the last result. */
@@ -170,7 +177,12 @@ const message = z.object({ message: z.string() });
 export const rpcContract = defineRpcContract({
   state: { input: z.object({ channel: z.string().optional() }).strict(), output: teamStateSchema },
   unread: { input: z.object({}).strict(), output: z.object({ total: z.number() }) },
-  thread: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ messages: z.array(pageMessageSchema), invocations: z.array(pageInvocationSchema), cards: cardsSchema, task: pageTaskSchema.nullable() }) },
+  thread: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ messages: z.array(pageMessageSchema), invocations: z.array(pageInvocationSchema), cards: cardsSchema, task: pageTaskSchema.nullable(), call: pageCallSchema.nullable() }) },
+  callStart: { input: z.object({ channel: z.string() }).strict(), output: z.object({ ok: z.boolean() }) },
+  callJoin: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ url: z.string() }) },
+  callEnd: { input: z.object({ rootId: z.number().int() }).strict(), output: z.object({ ok: z.boolean() }) },
+  callTranscribe: { input: z.object({ rootId: z.number().int(), name: z.string().max(300), mime: z.string().max(200), dataBase64: z.string() }).strict(), output: z.object({ ok: z.boolean() }) },
+  callTasks: { input: z.object({ rootId: z.number().int(), titles: z.array(z.string().trim().min(1).max(2000)).min(1).max(20) }).strict(), output: z.object({ created: z.number(), left: z.array(z.string()), error: z.string().nullable() }) },
   setTask: { input: z.object({ messageId: z.number().int(), action: z.enum(TASK_ACTIONS) }).strict(), output: z.object({ ok: z.boolean() }) },
   assignAgent: { input: z.object({ messageId: z.number().int(), handle: z.string() }).strict(), output: z.object({ message: z.string() }) },
   issueDraft: {
@@ -325,6 +337,12 @@ export default function teamPlugin(bb: BbPluginApi) {
   const taskOf = (rootId: number): Task | null => {
     const row = db.prepare(`SELECT json FROM tasks WHERE root_id = ?`).get(rootId) as { json: string } | undefined;
     return row ? taskSchema.parse(JSON.parse(row.json)) : null;
+  };
+
+  const upsertCall = (c: Call) => mirrorCall(db, c);
+  const callOf = (rootId: number): Call | null => {
+    const row = db.prepare(`SELECT json FROM calls WHERE root_id = ?`).get(rootId) as { json: string } | undefined;
+    return row ? callSchema.parse(JSON.parse(row.json)) : null;
   };
 
   const dir = () => ({ members: snap.members, agents: snap.agents });
@@ -605,6 +623,9 @@ export default function teamPlugin(bb: BbPluginApi) {
         if (e.payload.task) upsertTask(e.payload.task);
         else dropTask(e.payload.root_id);
         break;
+      case "call.updated":
+        upsertCall(e.payload.call);
+        break;
       case "integrations.updated":
         snap.integrations = integrationsSchema.parse(e.payload.integrations);
         await saveSnap();
@@ -795,6 +816,7 @@ export default function teamPlugin(bb: BbPluginApi) {
           online = st.members.filter((m) => m.online).map((m) => m.id);
           // tasks may have changed while an older plugin of this bb skipped their events
           st.tasks?.forEach(upsertTask);
+          st.calls?.forEach(upsertCall);
           await saveSnap();
         } catch (e) {
           log("warn", `state after connect: ${errText(e)}`);
@@ -911,6 +933,15 @@ export default function teamPlugin(bb: BbPluginApi) {
     mine: t.assignee_id === snap.me?.id,
     agent: t.agent_id ? (agentById(t.agent_id)?.handle ?? null) : null,
   });
+  const pageCall = (c: Call): PageCall => {
+    const names = (ids: string[]) => ids.map((id) => memberById(id)?.name ?? "?");
+    return { root_id: c.root_id, provider: c.provider, url: c.url, started_at: c.started_at, ended_at: c.ended_at, active: names(c.active), participants: names(c.participants) };
+  };
+  const needCall = (rootId: number) => {
+    const call = callOf(rootId);
+    if (!call) throw refuse("not_found", `у сообщения ${rootId} нет созвона`);
+    return call;
+  };
   const unread = async (ch: Channel) => {
     const read = (await bb.storage.kv.get<number>(`read:${ch.id}`)) ?? 0;
     const me = snap.me?.id ?? "";
@@ -1038,6 +1069,7 @@ export default function teamPlugin(bb: BbPluginApi) {
       let invocations: PageInvocation[] = [];
       let cards: Record<string, PageCard> = {};
       const tasks = ch ? (db.prepare(`SELECT json FROM tasks WHERE channel_id = ?`).all(ch.id) as { json: string }[]).map((r) => pageTask(taskSchema.parse(JSON.parse(r.json)))) : [];
+      const calls = ch ? (db.prepare(`SELECT json FROM calls WHERE channel_id = ?`).all(ch.id) as { json: string }[]).map((r) => pageCall(callSchema.parse(JSON.parse(r.json)))) : [];
       if (ch) {
         const roots = (db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel_id = ? AND root_id IS NULL ORDER BY id DESC LIMIT 200) ORDER BY id`).all(ch.id) as MsgRow[]).map(decode);
         const counts = new Map(
@@ -1074,6 +1106,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         invocations,
         cards,
         tasks,
+        calls,
         linear: !!integrationEnv().linear,
         update: updater.view(),
       };
@@ -1098,7 +1131,8 @@ export default function teamPlugin(bb: BbPluginApi) {
       const raw = (db.prepare(`SELECT * FROM messages WHERE id = ? OR root_id = ? ORDER BY id`).all(rootId, rootId) as MsgRow[]).map(decode);
       const invs = (db.prepare(`SELECT json FROM invocations WHERE root_id = ? ORDER BY updated_at`).all(rootId) as { json: string }[]).map((r) => pageInvocation(invocationSchema.parse(JSON.parse(r.json))));
       const task = taskOf(rootId);
-      return { messages: raw.map((m) => pageMessage(m)), invocations: invs, cards: cardsFor(raw), task: task ? pageTask(task) : null };
+      const call = callOf(rootId);
+      return { messages: raw.map((m) => pageMessage(m)), invocations: invs, cards: cardsFor(raw), task: task ? pageTask(task) : null, call: call ? pageCall(call) : null };
     },
     post: ({ channel, text, rootId, files }) => whileSending(async () => {
       const c = needClient();
@@ -1138,6 +1172,79 @@ export default function teamPlugin(bb: BbPluginApi) {
         throw asRefusal(e);
       }
     },
+    callStart: async ({ channel }) => {
+      const c = needClient();
+      try {
+        const r = await c.startCall(channel.replace(/^#/, ""));
+        upsertMessage(r.message);
+        upsertCall(r.call);
+        await bb.storage.kv.set(`read:${r.message.channel_id}`, r.message.id);
+        changed();
+        return { ok: true };
+      } catch (e) {
+        if (e instanceof RoomHttpError && e.status === 404) throw refuse("invalid", "сервер комнаты ещё не умеет созвоны: его нужно обновить до 0.7");
+        throw asRefusal(e);
+      }
+    },
+    callJoin: async ({ rootId }) => {
+      const c = needClient();
+      try {
+        const r = await c.joinCall(needCall(rootId).id);
+        return { url: "url" in r ? r.url : `${c.url}${r.path}` };
+      } catch (e) {
+        throw asRefusal(e);
+      }
+    },
+    callEnd: async ({ rootId }) => {
+      const c = needClient();
+      try {
+        upsertCall((await c.endCall(needCall(rootId).id)).call);
+        changed();
+        return { ok: true };
+      } catch (e) {
+        throw asRefusal(e);
+      }
+    },
+    callTranscribe: ({ rootId, name, mime, dataBase64 }) => whileSending(async () => {
+      const c = needClient();
+      const call = needCall(rootId);
+      const bytes = Buffer.from(dataBase64, "base64");
+      if (!bytes.length || bytes.length > MAX_FILE_BYTES) throw refuse("invalid", `${name}: пустой файл или больше 25 МБ`);
+      let text: string;
+      try {
+        text = await transcribe(cliPath, new Uint8Array(bytes), name, mime);
+      } catch (e) {
+        throw refuse("invalid", `не расшифровалось: ${errText(e)}`);
+      }
+      try {
+        const p = transcriptPost(text, name);
+        const { file } = await c.upload(p.file.bytes, p.file.name, p.file.mime);
+        const r = await c.post({ channel: call.channel_id, root_id: rootId, text: p.text, file_ids: [file.id] });
+        upsertMessage(r.message);
+        changed();
+        return { ok: true };
+      } catch (e) {
+        throw asRefusal(e);
+      }
+    }),
+    callTasks: ({ rootId, titles }) => whileSending(async () => {
+      const c = needClient();
+      const call = needCall(rootId);
+      let created = 0;
+      for (const [i, title] of titles.entries()) {
+        try {
+          const r = await c.post({ channel: call.channel_id, text: callTaskText(title, rootId) });
+          upsertMessage(r.message);
+          created++;
+          await applyTask(c, r.message.id, "take");
+        } catch (e) {
+          changed();
+          return { created, left: titles.slice(Math.max(created, i)), error: errText(e) };
+        }
+      }
+      changed();
+      return { created, left: [], error: null };
+    }),
     markRead: async ({ channel }) => {
       const ch = channelOf(channel);
       if (ch) await bb.storage.kv.set(`read:${ch.id}`, maxMessageId(ch.id));

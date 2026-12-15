@@ -2,7 +2,7 @@
 // Message ids are numbered per room database, so a mirror filled from one copy
 // (instance) must not be mixed with another: the same id means a different message.
 import type { RoomClient } from "./client";
-import type { Invocation, Message, RoomState, Task } from "./protocol";
+import type { Call, Invocation, Message, RoomState, Task } from "./protocol";
 import type { Db } from "./runs";
 
 /** Schema migrations of the plugin database (append only). */
@@ -28,6 +28,7 @@ export const MIGRATIONS = [
   `ALTER TABLE messages ADD COLUMN meta TEXT`,
   `ALTER TABLE local_agents ADD COLUMN extra_projects TEXT`,
   `CREATE TABLE tasks (root_id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, json TEXT NOT NULL)`,
+  `CREATE TABLE calls (root_id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, json TEXT NOT NULL)`,
 ];
 
 export const upsertMessage = (db: Db, m: Message) =>
@@ -45,6 +46,9 @@ export const upsertInvocation = (db: Db, i: Invocation) =>
 
 export const upsertTask = (db: Db, t: Task) =>
   db.prepare(`INSERT INTO tasks (root_id, channel_id, json) VALUES (?, ?, ?) ON CONFLICT(root_id) DO UPDATE SET channel_id = excluded.channel_id, json = excluded.json`).run(t.root_id, t.channel_id, JSON.stringify(t));
+
+export const upsertCall = (db: Db, c: Call) =>
+  db.prepare(`INSERT INTO calls (root_id, channel_id, json) VALUES (?, ?, ?) ON CONFLICT(root_id) DO UPDATE SET channel_id = excluded.channel_id, json = excluded.json`).run(c.root_id, c.channel_id, JSON.stringify(c));
 
 /**
  * Full reload from REST: the last messages of every channel, calls, tasks.
@@ -66,5 +70,7 @@ export async function reloadMirror(db: Db, client: Pick<RoomClient, "state" | "m
   (await client.invocations()).invocations.forEach((i) => upsertInvocation(db, i));
   db.prepare(`DELETE FROM tasks`).run();
   (state.tasks ?? []).forEach((t) => upsertTask(db, t));
+  db.prepare(`DELETE FROM calls`).run();
+  (state.calls ?? []).forEach((c) => upsertCall(db, c));
   return { state, wiped };
 }
