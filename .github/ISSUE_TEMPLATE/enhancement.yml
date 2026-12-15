@@ -1,0 +1,17 @@
+name: Улучшение
+description: Идея или просьба
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: Что хочется
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Зачем
+      description: Какую задачу это решит, как вы делаете это сейчас
+    validations:
+      required: true
