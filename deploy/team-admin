@@ -5,7 +5,8 @@
 #   team-admin member list | revoke <name> | rotate <name> [--env]
 #   team-admin channel add <name> [topic] | channel list
 #   team-admin agents
-#   team-admin backup                      run the daily backup now
+#   team-admin backup [--predeploy]        run the daily backup now (--predeploy: read-only predeploy-<time> copy, last 5 kept)
+#   team-admin stats                       instance=… last_event_id=… messages=… members=… (read-only; deploy.sh compares)
 #   team-admin linear route team FE general | linear status   Linear events → channel
 #   team-admin share github owner/repo | shares              what colleagues' agent calls may see
 #   team-admin status                      container, health, last backups

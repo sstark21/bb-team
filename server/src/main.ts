@@ -5,9 +5,11 @@
 //   PORT             listen port (default 8787)
 //   TEAM_GUEST_CALLS  "on" lets members call agents their owners opened; anything else: only owners
 //   LINEAR_WEBHOOK_SECRET  signing secret of the Linear webhook; without it POST /api/hooks/linear is 404
+//   TEAM_ALLOW_NEW_DB "1": start an empty room even though the backup dir holds copies of one
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { backupDue, runBackup } from "./backup";
+import { requireDatabase } from "./guard";
 import { startServer } from "./http";
 import { Room } from "./room";
 
@@ -16,7 +18,9 @@ const backupDir = process.env.TEAM_BACKUP_DIR ?? join(dataDir, "backups");
 const backupHour = Number(process.env.TEAM_BACKUP_HOUR ?? 1);
 mkdirSync(dataDir, { recursive: true });
 
-const room = new Room(join(dataDir, "team.sqlite"));
+const dbPath = join(dataDir, "team.sqlite");
+requireDatabase("team-room", dbPath, backupDir);
+const room = new Room(dbPath);
 room.guestCalls = process.env.TEAM_GUEST_CALLS === "on";
 console.log(`guest calls: ${room.guestCalls ? "on" : "off"}`);
 const srv = startServer(room, { port: Number(process.env.PORT ?? 8787), dataDir, linearSecret: process.env.LINEAR_WEBHOOK_SECRET ?? null });

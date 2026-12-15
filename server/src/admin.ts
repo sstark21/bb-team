@@ -12,7 +12,8 @@
 //   agent close <handle>                  answer only the owner (and drop queued guest calls)
 //   invocations [--open]                  recent calls, or the ones taken but not finished
 //   invocation cancel <id> [reason]       close a stuck call; the owner's bb stops its turn
-//   backup                                run the daily backup now
+//   backup [--predeploy]                  run the daily backup now (--predeploy: a read-only predeploy-<time> copy, last 5 kept)
+//   stats                                 instance=… last_event_id=… messages=… members=…, read-only (deploy.sh compares before and after)
 //   linear route team|project <key> <channel>   Linear events of a team (FE) or a project (id or name) go to a channel
 //   linear unroute team|project <key>
 //   linear status                         webhook secret set?, routes
@@ -20,7 +21,8 @@
 //   unshare github|linear <key>
 //   shares
 import { join } from "node:path";
-import { runBackup } from "./backup";
+import { formatStats, readStats, runBackup, runPredeployCopy } from "./backup";
+import { requireDatabase } from "./guard";
 import { Room, RoomError } from "./room";
 
 const dataDir = process.env.TEAM_DATA_DIR ?? "./data";
@@ -33,7 +35,25 @@ const [area, cmd, ...rest] = argv.filter((a) => !a.startsWith("--"));
 const pos = rest;
 const date = (ms: number | null) => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "-");
 
-const room = new Room(join(dataDir, "team.sqlite"));
+const dbPath = join(dataDir, "team.sqlite");
+
+// Read-only commands for deploy.sh: no Room (no migrations, never creates a database).
+if (area === "stats" || (area === "backup" && flag("--predeploy"))) {
+  try {
+    if (area === "stats") console.log(formatStats(readStats(dbPath)));
+    else {
+      const r = runPredeployCopy(dbPath, backupDir);
+      console.log(`${r.db}\npruned: ${r.pruned.join(", ") || "-"}`);
+    }
+    process.exit(0);
+  } catch (e) {
+    console.error(`team-admin: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
+}
+
+requireDatabase("team-admin", dbPath, backupDir);
+const room = new Room(dbPath);
 const channelName = (id: string) => room.channel(id)?.name ?? id;
 const printToken = (name: string, token: string) => {
   if (flag("--env")) console.log(`TEAM_URL=${publicUrl}\nTEAM_TOKEN=${token}`);
@@ -116,7 +136,7 @@ try {
     console.log(`${r.db}\nfiles copied: ${r.filesCopied}, pruned: ${r.pruned.join(", ") || "-"}`);
   } else {
     console.log(
-      "usage: team-admin invite <name>... | member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup\n" +
+      "usage: team-admin invite <name>... | member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup [--predeploy] | stats\n" +
         "       team-admin linear route|unroute team|project <key> [channel] | linear status | share|unshare github|linear <key> | shares",
     );
     process.exitCode = area ? 1 : 0;
