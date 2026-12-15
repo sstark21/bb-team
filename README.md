@@ -117,7 +117,7 @@ TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 Хост `projects`, каталог `/srv/bb-team`, свой compose-проект `bb-team`. Хаб (`/srv/bb-n8n-task-hub`) не затрагивается.
 
 1. `deploy/deploy.sh projects`: копирует `server/` и `deploy/`, создаёт `data/` и `backups/`, собирает и запускает контейнер. Порт только `127.0.0.1:8790`.
-2. Туннель (один раз, с Mac). Туннель `bb-team` уже создан: `f8bcc388-2fb9-4a1d-95ee-2e6a2c4fd0b8`. На хосте лежат `deploy/tunnel/config.yml` и `creds.json` (владелец 65532, 0600), в `.env` стоит `COMPOSE_PROFILES=tunnel`. DNS: CNAME `team` → `<uuid>.cfargotunnel.com` (Proxied) в зоне kotproject.dev.
+2. Туннель (один раз, с Mac). Туннель `bb-team` уже создан: `<tunnel-uuid>`. На хосте лежат `deploy/tunnel/config.yml` и `creds.json` (владелец 65532, 0600), в `.env` стоит `COMPOSE_PROFILES=tunnel`. DNS: CNAME `team` → `<uuid>.cfargotunnel.com` (Proxied) в зоне kotproject.dev.
    Осторожно: `~/.cloudflared/cert.pem` на Mac выписан на одну зону, а `~/.cloudflared/config.yml` задаёт свой туннель. Поэтому `cloudflared tunnel route dns` без явных `--origincert` для нужной зоны и id туннеля создаст запись не в той зоне и не на тот туннель. Перед командой проверьте зону сертификата.
 3. Участники: `ssh projects /srv/bb-team/deploy/team-admin member add <имя>` печатает `TEAM_URL` и `TEAM_TOKEN` один раз.
 4. Linear (по желанию): `LINEAR_WEBHOOK_SECRET` в `deploy/.env`, `team-admin linear route team <KEY> general`; общие репозитории — `team-admin share github <owner/repo>`.
@@ -136,3 +136,7 @@ TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 4. Проверяет: `bb team status` → `connection: online`. Страница «Команда» в левой панели.
 5. По желанию — свои ключи GitHub и Linear для карточек и задач (раздел «GitHub и Linear»).
 6. Своего агента заводит в «Команда» → «Мои агенты»: имя для @, проект bb (для вызовов коллег нужен git-проект на этой машине и claude-code), пресет, каналы.
+
+## Лицензия
+
+[MIT](LICENSE).

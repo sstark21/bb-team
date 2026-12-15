@@ -95,7 +95,7 @@ describe("secrets in a typical .env and config", () => {
       "DATABASE_URL=postgres://admin:S3cr3tPass@db.internal:5432/app",
       "REDIS_URL=redis://:redispass123@cache:6379",
       "N8N_ENCRYPTION_KEY=0f9e8d7c6b5a49382716",
-      "STRIPE_SECRET_KEY=sk_live_51HkQyZ2eZvKYlo2C0aBcDeFgHiJkLmN",
+      "STRIPE_SECRET_KEY=sk_live_FAKEFAKEFAKEFAKEFAKEFAKEFAKE",
       "GOOGLE_API_KEY=AIzaSyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY",
       "TELEGRAM_BOT_TOKEN=123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
       "GITLAB_TOKEN=glpat-xxxxxxxxxxxxxxxxxxxx",
@@ -106,7 +106,7 @@ describe("secrets in a typical .env and config", () => {
       "RANDOM_BLOB=Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MEFiQ2RFZkdo",
     ].join("\n");
     const s = scrubSecrets(env);
-    for (const leak of ["S3cr3tPass", "redispass123", "0f9e8d7c6b5a49382716", "sk_live_51", "AIzaSyD", "AAHdqTcv", "glpat-x", "xapp-1", "a long session secret", "mailpass99", "wJalrXUtnFEMI", "Zm9vYmFy"])
+    for (const leak of ["S3cr3tPass", "redispass123", "0f9e8d7c6b5a49382716", "sk_live_FAKE", "AIzaSyD", "AAHdqTcv", "glpat-x", "xapp-1", "a long session secret", "mailpass99", "wJalrXUtnFEMI", "Zm9vYmFy"])
       expect(s).not.toContain(leak);
     for (const name of ["DATABASE_URL=", "N8N_ENCRYPTION_KEY=", "TELEGRAM_BOT_TOKEN=", "SMTP_PASS="]) expect(s).toContain(name);
     expect(s).toContain("postgres://admin:[скрыто]@db.internal");
