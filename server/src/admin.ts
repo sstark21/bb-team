@@ -12,7 +12,8 @@
 //   agent close <handle>                  answer only the owner (and drop queued guest calls)
 //   invocations [--open]                  recent calls, or the ones taken but not finished
 //   invocation cancel <id> [reason]       close a stuck call; the owner's bb stops its turn
-//   backup                                run the daily backup now
+//   backup [--predeploy]                  run the daily backup now (--predeploy: a separate predeploy-<time> copy)
+//   stats                                 instance=… last_event_id=… messages=… members=… (deploy.sh compares before and after)
 //   linear route team|project <key> <channel>   Linear events of a team (FE) or a project (id or name) go to a channel
 //   linear unroute team|project <key>
 //   linear status                         webhook secret set?, routes
@@ -20,7 +21,8 @@
 //   unshare github|linear <key>
 //   shares
 import { join } from "node:path";
-import { runBackup } from "./backup";
+import { runBackup, runPredeployCopy } from "./backup";
+import { missingDatabase } from "./guard";
 import { Room, RoomError } from "./room";
 
 const dataDir = process.env.TEAM_DATA_DIR ?? "./data";
@@ -33,7 +35,13 @@ const [area, cmd, ...rest] = argv.filter((a) => !a.startsWith("--"));
 const pos = rest;
 const date = (ms: number | null) => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "-");
 
-const room = new Room(join(dataDir, "team.sqlite"));
+const dbPath = join(dataDir, "team.sqlite");
+const missing = missingDatabase(dbPath, backupDir, process.env.TEAM_ALLOW_NEW_DB === "1");
+if (missing) {
+  console.error(`team-admin: ${missing}`);
+  process.exit(1);
+}
+const room = new Room(dbPath);
 const channelName = (id: string) => room.channel(id)?.name ?? id;
 const printToken = (name: string, token: string) => {
   if (flag("--env")) console.log(`TEAM_URL=${publicUrl}\nTEAM_TOKEN=${token}`);
@@ -111,12 +119,18 @@ try {
     for (const s of i.shared) console.log(`${s.kind.padEnd(7)} ${s.key}`);
     for (const r of i.linear_routes) console.log(`linear  ${r.kind === "team" ? r.key : `project ${r.key}`} (routed to #${channelName(r.channel_id)})`);
     if (!i.shared.length && !i.linear_routes.length) console.log("nothing shared: colleagues' calls get only public GitHub content");
+  } else if (area === "backup" && flag("--predeploy")) {
+    const r = runPredeployCopy(room, backupDir);
+    console.log(`${r.db}\npruned: ${r.pruned.join(", ") || "-"}`);
+  } else if (area === "stats") {
+    const s = room.stats();
+    console.log(`instance=${s.instance} last_event_id=${s.last_event_id} messages=${s.messages} members=${s.members}`);
   } else if (area === "backup") {
     const r = runBackup(room, dataDir, backupDir);
     console.log(`${r.db}\nfiles copied: ${r.filesCopied}, pruned: ${r.pruned.join(", ") || "-"}`);
   } else {
     console.log(
-      "usage: team-admin invite <name>... | member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup\n" +
+      "usage: team-admin invite <name>... | member add|list|revoke|rotate … | channel add|list … | agents [--open] | agent close <handle> | invocations [--open] | invocation cancel <id> | backup [--predeploy] | stats\n" +
         "       team-admin linear route|unroute team|project <key> [channel] | linear status | share|unshare github|linear <key> | shares",
     );
     process.exitCode = area ? 1 : 0;

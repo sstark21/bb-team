@@ -117,12 +117,18 @@ TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 Хост `projects`, каталог `/srv/bb-team`, свой compose-проект `bb-team`. Хаб (`/srv/bb-n8n-task-hub`) не затрагивается.
 
 1. `deploy/deploy.sh projects`: копирует `server/` и `deploy/`, создаёт `data/` и `backups/`, собирает и запускает контейнер. Порт только `127.0.0.1:8790`.
+   - База живёт в `/srv/bb-team/data` (bind mount `../data`), вне копируемых папок: деплой её не трогает.
+   - Перед заменой контейнера деплой снимает копию `backups/predeploy-<время>.sqlite` (хранятся 5), после — сверяет `team-admin stats`: тот же id экземпляра, номер последнего события не меньше. Иначе падает с подсказкой, как вернуть копию.
+   - Если на хосте нет `data/team.sqlite`, деплой отказывается. Новая комната на новом хосте — `TEAM_INIT=1 deploy/deploy.sh <host>`.
+   - Сервер не стартует на отсутствующей базе, если в `backups/` есть копии комнаты (неверный mount или путь). Пустую комнату намеренно — `TEAM_ALLOW_NEW_DB=1` в `deploy/.env`.
 2. Туннель (один раз, с Mac). Туннель `bb-team` уже создан: `<tunnel-uuid>`. На хосте лежат `deploy/tunnel/config.yml` и `creds.json` (владелец 65532, 0600), в `.env` стоит `COMPOSE_PROFILES=tunnel`. DNS: CNAME `team` → `<uuid>.cfargotunnel.com` (Proxied) в зоне kotproject.dev.
    Осторожно: `~/.cloudflared/cert.pem` на Mac выписан на одну зону, а `~/.cloudflared/config.yml` задаёт свой туннель. Поэтому `cloudflared tunnel route dns` без явных `--origincert` для нужной зоны и id туннеля создаст запись не в той зоне и не на тот туннель. Перед командой проверьте зону сертификата.
 3. Участники: `ssh projects /srv/bb-team/deploy/team-admin member add <имя>` печатает `TEAM_URL` и `TEAM_TOKEN` один раз.
 4. Linear (по желанию): `LINEAR_WEBHOOK_SECRET` в `deploy/.env`, `team-admin linear route team <KEY> general`; общие репозитории — `team-admin share github <owner/repo>`.
 
 С 0.6.0 сервер ждёт плагин 0.6.0: старые показывают «обновите плагин», а вызовы не от хозяина им не отдаются.
+
+Не копируйте живой `data/team.sqlite` отдельно от `-wal`: свежие записи лежат в `team.sqlite-wal`, и файл без него может оказаться пустой комнатой. Целая копия — `team-admin backup`.
 
 Восстановление: `docker compose stop team`, скопировать `backups/team-<дата>.sqlite` в `data/team.sqlite` (удалить `data/team.sqlite-wal` и `-shm`), `docker compose start team`. Плагины сами перечитают всё по новому id экземпляра.
 

@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { Room } from "./room";
 
 export const KEEP = 14;
+/** Copies taken by deploy.sh right before it replaces the container. */
+export const KEEP_PREDEPLOY = 5;
 
 export function dayStamp(d = new Date()) {
   return d.toISOString().slice(0, 10);
@@ -16,15 +18,7 @@ export function dayStamp(d = new Date()) {
 export function runBackup(room: Room, dataDir: string, backupDir: string, now = new Date()): { db: string; filesCopied: number; pruned: string[] } {
   mkdirSync(backupDir, { recursive: true });
   const db = join(backupDir, `team-${dayStamp(now)}.sqlite`);
-  // Written under a temporary name: a copy that failed half-way is not mistaken for today's backup.
-  const tmp = `${db}.partial`;
-  rmSync(tmp, { force: true });
-  room.backupTo(tmp);
-  // A restored copy must not look like the live database: clients compare this id and reload.
-  const copy = new Database(tmp);
-  copy.query(`INSERT INTO meta (key, value) VALUES ('instance', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(randomBytes(8).toString("hex"));
-  copy.close();
-  renameSync(tmp, db);
+  copyDatabase(room, db);
 
   let filesCopied = 0;
   const src = join(dataDir, "files");
@@ -48,6 +42,38 @@ export function runBackup(room: Room, dataDir: string, backupDir: string, now = 
   const pruned = copies.slice(0, Math.max(0, copies.length - KEEP));
   for (const f of pruned) rmSync(join(backupDir, f), { force: true });
   return { db, filesCopied, pruned };
+}
+
+/**
+ * A consistent copy of the database at `path`, written under a temporary name
+ * so a copy that failed half-way is never mistaken for a finished one.
+ */
+function copyDatabase(room: Room, path: string) {
+  const tmp = `${path}.partial`;
+  rmSync(tmp, { force: true });
+  room.backupTo(tmp);
+  // A restored copy must not look like the live database: clients compare this id and reload.
+  const copy = new Database(tmp);
+  copy.query(`INSERT INTO meta (key, value) VALUES ('instance', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(randomBytes(8).toString("hex"));
+  copy.close();
+  renameSync(tmp, path);
+}
+
+/**
+ * Copy taken right before a deploy: `predeploy-<UTC time>.sqlite` next to the
+ * daily copies. A separate name, so a second deploy on the same day does not
+ * overwrite the daily copy with a database the first deploy may have broken.
+ * Keeps the last KEEP_PREDEPLOY.
+ */
+export function runPredeployCopy(room: Room, backupDir: string, now = new Date()): { db: string; pruned: string[] } {
+  mkdirSync(backupDir, { recursive: true });
+  const stamp = now.toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";
+  const db = join(backupDir, `predeploy-${stamp}.sqlite`);
+  copyDatabase(room, db);
+  const copies = readdirSync(backupDir).filter((f) => /^predeploy-\d{8}T\d{6}Z\.sqlite$/.test(f)).sort();
+  const pruned = copies.slice(0, Math.max(0, copies.length - KEEP_PREDEPLOY));
+  for (const f of pruned) rmSync(join(backupDir, f), { force: true });
+  return { db, pruned };
 }
 
 /** True when today's (UTC) copy is missing and it is past `hour` UTC. */
