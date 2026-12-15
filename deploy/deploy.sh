@@ -16,7 +16,14 @@ DEST="${TEAM_DIR:-/srv/bb-team}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WAIT="${TEAM_DEPLOY_WAIT:-90}" # seconds for the new container to become healthy
 IMAGE=bb-team/room
-SSH=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o BatchMode=yes)
+# One persistent connection (ControlMaster) shared by every ssh and rsync below, so sshd refusing
+# new connections for a while (GH-15) cannot hit us after the first one is open. A short socket dir:
+# unix socket paths are limited to ~100 bytes.
+CTL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bbd.XXXXXX")"
+trap 'ssh -o ControlPath="$CTL_DIR/c" -O exit x >/dev/null 2>&1 || true; rm -rf "$CTL_DIR"' EXIT
+SSH=(ssh -o ConnectTimeout=10 -o ConnectionAttempts=10 -o ServerAliveInterval=15 -o BatchMode=yes
+  -o ControlMaster=auto -o ControlPath="$CTL_DIR/c" -o ControlPersist=10m)
+SSH_RETRIES="${TEAM_SSH_RETRIES:-6}" # extra tries when ssh cannot connect (exit 255)
 IN="cd '$DEST/deploy' &&"
 COMPOSE="docker compose --env-file .env"
 # admin commands from the image just built, in a one-off container with the same mounts
@@ -24,7 +31,18 @@ ADMIN_NEW="$COMPOSE run --rm --no-deps -T team bun server/src/admin.ts"
 ADMIN_LIVE="$COMPOSE exec -T team bun server/src/admin.ts"
 
 die() { echo "deploy: $*" >&2; exit 1; }
-remote() { "${SSH[@]}" "$HOST" "$1"; }
+# ssh exit 255 is a connection failure (refused, timeout): the command did not run, so trying again
+# is safe. Any other exit code is the remote command's own and is returned as is.
+remote() {
+  local n=0 rc=0
+  while :; do
+    "${SSH[@]}" "$HOST" "$1" && return 0 || rc=$?
+    [ "$rc" = 255 ] && [ "$n" -lt "$SSH_RETRIES" ] || return "$rc"
+    n=$((n + 1))
+    echo "deploy: ssh to $HOST failed, retry $n/$SSH_RETRIES in $((n * 5))s" >&2
+    sleep $((n * 5))
+  done
+}
 # value of an exact key in "instance=… last_event_id=… messages=… members=…"
 field() {
   local kv
