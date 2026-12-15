@@ -24,6 +24,7 @@ import pkg from "./package.json";
 import { authorName, extraProjects, mentionsMember, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
 import { teamCli } from "./lib/cli";
 import { guestCopies } from "./lib/guest";
+import { MIGRATIONS, reloadMirror, upsertInvocation as mirrorInvocation, upsertMessage as mirrorMessage, upsertTask as mirrorTask } from "./lib/mirror";
 import {
   agentSchema,
   channelSchema,
@@ -229,29 +230,7 @@ type Snapshot = { me: Member | null; server: ServerInfo | null; channels: Channe
 
 export default function teamPlugin(bb: BbPluginApi) {
   const db = bb.storage.database();
-  bb.storage.migrate(db, [
-    `CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, root_id INTEGER, author_kind TEXT NOT NULL, author_id TEXT NOT NULL, text TEXT NOT NULL, mentions TEXT NOT NULL, files TEXT NOT NULL, invocation_id TEXT, created_at INTEGER NOT NULL)`,
-    `CREATE INDEX messages_channel ON messages (channel_id, root_id, id)`,
-    `CREATE TABLE invocations (id TEXT PRIMARY KEY, root_id INTEGER NOT NULL, owner_id TEXT NOT NULL, status TEXT NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
-    `CREATE TABLE local_agents (handle TEXT PRIMARY KEY, project_id TEXT NOT NULL, preset TEXT, provider_id TEXT, model TEXT, reasoning TEXT, permission TEXT, created_at INTEGER NOT NULL)`,
-    `CREATE TABLE conversations (key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mode TEXT NOT NULL, channel_id TEXT NOT NULL, root_id INTEGER NOT NULL, agent_id TEXT NOT NULL, seen_up_to INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-    `CREATE INDEX conversations_thread ON conversations (thread_id)`,
-    `CREATE TABLE runs (invocation_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-    `CREATE TABLE log (at INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL)`,
-    `ALTER TABLE runs ADD COLUMN outcome TEXT`,
-    `ALTER TABLE runs ADD COLUMN reply TEXT`,
-    `ALTER TABLE runs ADD COLUMN posted_id INTEGER`,
-    `ALTER TABLE runs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
-    `ALTER TABLE runs ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0`,
-    `ALTER TABLE runs ADD COLUMN replying_at INTEGER`,
-    `ALTER TABLE runs ADD COLUMN needs_owner INTEGER NOT NULL DEFAULT 0`,
-    `CREATE TABLE seat (id TEXT NOT NULL)`,
-    `INSERT INTO seat (id) VALUES (lower(hex(randomblob(12))))`,
-    `ALTER TABLE runs ADD COLUMN note TEXT`,
-    `ALTER TABLE messages ADD COLUMN meta TEXT`,
-    `ALTER TABLE local_agents ADD COLUMN extra_projects TEXT`,
-    `CREATE TABLE tasks (root_id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, json TEXT NOT NULL)`,
-  ]);
+  bb.storage.migrate(db, MIGRATIONS);
   /** This bb install's id in the room: which seat took a call. */
   const seat = (db.prepare(`SELECT id FROM seat LIMIT 1`).get() as { id: string }).id;
 
@@ -303,19 +282,9 @@ export default function teamPlugin(bb: BbPluginApi) {
   };
 
   const decode = (r: MsgRow): Message => ({ ...r, mentions: JSON.parse(r.mentions), files: JSON.parse(r.files), meta: r.meta ? JSON.parse(r.meta) : null });
-  const upsertMessage = (m: Message) =>
-    db
-      .prepare(
-        `INSERT INTO messages (id, channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET text = excluded.text, mentions = excluded.mentions, files = excluded.files, meta = excluded.meta`,
-      )
-      .run(m.id, m.channel_id, m.root_id, m.author_kind, m.author_id, m.text, JSON.stringify(m.mentions), JSON.stringify(m.files), m.invocation_id, m.meta ? JSON.stringify(m.meta) : null, m.created_at);
-  const upsertInvocation = (i: Invocation) =>
-    db
-      .prepare(`INSERT INTO invocations (id, root_id, owner_id, status, json, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, json = excluded.json, updated_at = excluded.updated_at WHERE excluded.updated_at >= invocations.updated_at`)
-      .run(i.id, i.root_id, i.owner_id, i.status, JSON.stringify(i), i.updated_at);
-
-  const upsertTask = (t: Task) => db.prepare(`INSERT INTO tasks (root_id, channel_id, json) VALUES (?, ?, ?) ON CONFLICT(root_id) DO UPDATE SET channel_id = excluded.channel_id, json = excluded.json`).run(t.root_id, t.channel_id, JSON.stringify(t));
+  const upsertMessage = (m: Message) => mirrorMessage(db, m);
+  const upsertInvocation = (i: Invocation) => mirrorInvocation(db, i);
+  const upsertTask = (t: Task) => mirrorTask(db, t);
   const dropTask = (rootId: number) => db.prepare(`DELETE FROM tasks WHERE root_id = ?`).run(rootId);
   const taskOf = (rootId: number): Task | null => {
     const row = db.prepare(`SELECT json FROM tasks WHERE root_id = ?`).get(rootId) as { json: string } | undefined;
@@ -538,19 +507,14 @@ export default function teamPlugin(bb: BbPluginApi) {
   /** Full reload from REST: directory, the last messages of every channel, calls. */
   async function resync() {
     if (!client) return;
-    const st = await client.state();
+    const { state: st, wiped } = await reloadMirror(db, client, await bb.storage.kv.get<string>("mirror"));
+    if (wiped) log("sync", `mirror cleared: it held another room database copy`);
     snap = { me: st.me, server: st.server, channels: st.channels, members: st.members, agents: st.agents, integrations: st.integrations ?? EMPTY_INTEGRATIONS };
     online = st.members.filter((m) => m.online).map((m) => m.id);
-    for (const ch of st.channels) {
-      const { messages } = await client.messages(ch.name, { limit: 500, replies: true });
-      messages.forEach(upsertMessage);
-    }
-    (await client.invocations()).invocations.forEach(upsertInvocation);
-    db.prepare(`DELETE FROM tasks`).run();
-    (st.tasks ?? []).forEach(upsertTask);
     await saveSnap();
     await setCursor(st.last_event_id);
     await bb.storage.kv.set("instance", st.server.instance ?? "");
+    await bb.storage.kv.set("mirror", st.server.instance ?? "");
     if (!(await bb.storage.kv.get("readInit"))) {
       for (const ch of st.channels) await bb.storage.kv.set(`read:${ch.id}`, maxMessageId(ch.id));
       await bb.storage.kv.set("readInit", true);
@@ -751,8 +715,10 @@ export default function teamPlugin(bb: BbPluginApi) {
         await saveSnap();
         // A different database copy (restored from a backup) or a log behind our cursor: reload everything.
         const known = await bb.storage.kv.get<string>("instance");
-        if ((info.server.instance && known && info.server.instance !== known) || cursor > info.last_event_id) {
-          log("sync", `room database changed (instance ${known} → ${info.server.instance}, cursor ${cursor}, server ${info.last_event_id})`);
+        // Before 0.6.1 a reload kept the old copy's messages; "mirror" says which copy the local tables hold.
+        const mirrored = await bb.storage.kv.get<string>("mirror");
+        if ((info.server.instance && ((known && info.server.instance !== known) || mirrored !== info.server.instance)) || cursor > info.last_event_id) {
+          log("sync", `room database changed (instance ${known} → ${info.server.instance}, mirror ${mirrored ?? "-"}, cursor ${cursor}, server ${info.last_event_id})`);
           await resync();
         } else if (info.server.instance && !known) await bb.storage.kv.set("instance", info.server.instance);
         log("connect", `online as ${info.me.name}, cursor ${cursor}, server last ${info.last_event_id}`);
