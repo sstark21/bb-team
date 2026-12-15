@@ -153,3 +153,33 @@ export const postResultSchema = z.object({
 });
 export type PostResult = z.infer<typeof postResultSchema>;
 export type PostInput = { channel: string; text: string; root_id?: number | null; file_ids?: string[]; as_agent?: string | null; invocation_id?: string | null; final?: boolean };
+
+// ------------------------------------------------------------------ file types
+
+const EXT_MIME: Record<string, string> = {
+  md: "text/markdown",
+  markdown: "text/markdown",
+  mdx: "text/markdown",
+  txt: "text/plain",
+  json: "application/json",
+  csv: "text/csv",
+  pdf: "application/pdf",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+/**
+ * A browser often gives an empty type (or octet-stream) for files it does not know, .md among them.
+ * Keep a real type; otherwise guess by extension.
+ */
+export function guessMime(name: string, type?: string | null): string {
+  const t = (type ?? "").split(";")[0]!.trim().toLowerCase();
+  if (t && t !== "application/octet-stream") return t;
+  const ext = name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
+  return (ext && EXT_MIME[ext]) || "application/octet-stream";
+}
+
+export const isMarkdownFile = (f: { name: string; mime: string }) => guessMime(f.name, f.mime) === "text/markdown";

@@ -21,6 +21,7 @@ import type { Directory, LocalAgentConfig, RunMode } from "./agent";
 import { buildPrompt, channelReply, conversationKey, execution, extraProjects, GUEST_PROVIDER, namedRepo, noFileMentions, repoOfKey, repoSlug, runMode, scrubSecrets } from "./agent";
 import type { GuestCopies } from "./guest";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
+import { guessMime } from "./protocol";
 import type { TurnState } from "./turns";
 import type { LinkData } from "./unfurl";
 
@@ -348,7 +349,7 @@ export class Runs {
         attachments.push({ name: f.name, path: this.d.guests.attach(key, f.id, f.name, bytes) });
         continue;
       }
-      const up = await this.d.threads.upload(projectId, bytes, f.name.replace(/@/g, "_"), f.mime);
+      const up = await this.d.threads.upload(projectId, bytes, f.name.replace(/@/g, "_"), guessMime(f.name, f.mime));
       attachments.push({ name: f.name, path: String(up.path) });
       files.push(up);
     }

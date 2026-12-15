@@ -10,6 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   MAX_CHAIN_DEPTH,
   MAX_TEXT,
+  guessMime,
   RESERVED_NAMES,
   type Agent,
   type Author,
@@ -360,7 +361,7 @@ export class Room {
   addFile(uploader: Member, meta: { sha256: string; name: string; mime: string; size: number }): FileMeta {
     const name = cleanFileName(meta.name);
     this.checkUploadQuota(uploader, meta.size);
-    const f: FileMeta = { id: id("f"), sha256: meta.sha256, name, mime: meta.mime.slice(0, 100) || "application/octet-stream", size: meta.size, uploader_id: uploader.id, created_at: this.now() };
+    const f: FileMeta = { id: id("f"), sha256: meta.sha256, name, mime: guessMime(name, meta.mime).slice(0, 100), size: meta.size, uploader_id: uploader.id, created_at: this.now() };
     this.db.query(`INSERT INTO files (id, sha256, name, mime, size, uploader_id, created_at) VALUES ($id, $sha256, $name, $mime, $size, $uploader_id, $created_at)`).run(f);
     return f;
   }
