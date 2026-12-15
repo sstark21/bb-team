@@ -131,7 +131,7 @@ TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 ## Подключить коллегу
 
 1. Админ: `ssh projects /srv/bb-team/deploy/team-admin member add <имя>` → передать адрес и токен лично.
-2. Проще всего `ssh projects /srv/bb-team/deploy/team-admin invite <имя>`: печатает готовое сообщение с токеном и командами. Плагин ставится с сервера команды (см. «Плагин с сервера»), доступ к GitHub не нужен. Обновление: те же две команды скачивания и `bb plugin reload team`.
+2. Проще всего `ssh projects /srv/bb-team/deploy/team-admin invite <имя>`: печатает готовое сообщение с токеном и командами. Плагин ставится из публичного git-репозитория (`bb plugin install git:https://github.com/sstark21/bb-team.git@main --subdirectory plugin --yes`): bb сам ставит зависимости, сервер для этого не нужен. Обновление: `bb plugin update team`. Запасной путь без GitHub — архив с сервера (см. «Плагин с сервера»).
 3. Вводит адрес и токен: `bb secret request TEAM_URL TEAM_TOKEN --purpose "Командный чат" --write-env ~/.bb/plugins/team/team.env`, затем `bb plugin reload team`.
 4. Проверяет: `bb team status` → `connection: online`. Страница «Команда» в левой панели.
 5. По желанию — свои ключи GitHub и Linear для карточек и задач (раздел «GitHub и Linear»).
