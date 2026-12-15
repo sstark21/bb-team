@@ -504,6 +504,13 @@ export default function teamPlugin(bb: BbPluginApi) {
   // ---------------------------------------------------------------- sync
 
   /** Full reload from REST: directory, the last messages of every channel, calls. */
+  /** Apply what the room has beyond our cursor (a message whose reply was lost may be there already). */
+  async function catchUp() {
+    if (!client) return;
+    const { events } = await client.events(cursor, 500);
+    for (const e of events) await applyEvent(e);
+  }
+
   async function resync() {
     if (!client) return;
     const st = await client.state();
@@ -759,8 +766,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         if (!client) return;
         await runs.recover();
         if (conn?.status.state === "online") return;
-        const { events } = await client.events(cursor, 500);
-        for (const e of events) await applyEvent(e);
+        await catchUp();
         for (const inv of (await client.pending()).invocations) await runs.take(inv);
       };
       await new Promise<void>((resolve) => {
@@ -995,7 +1001,21 @@ export default function teamPlugin(bb: BbPluginApi) {
         changed();
         return { messageId: r.message.id, skipped: r.skipped, invoked: r.invocations.map((i) => agentById(i.agent_id)?.handle ?? i.agent_id) };
       } catch (e) {
-        throw asRefusal(e);
+        const refusal = asRefusal(e);
+        if (!(e instanceof RoomHttpError && e.permanent)) {
+          // timeout / network / 5xx / 429: the room may have stored the message although the reply was lost
+          log("warn", `post failed (${errText(e)}); the message may or may not have arrived`);
+          let landed = false;
+          try {
+            const before = cursor;
+            await catchUp();
+            landed = cursor > before;
+          } catch {
+            /* still offline */
+          }
+          throw new Error(`не отправлено: ${errText(e)}.${landed ? " Лента обновлена — проверьте, не дошло ли сообщение, прежде чем повторять." : " Текст сохранён в поле, нажмите «Повторить»."}`);
+        }
+        throw refusal;
       }
     },
     setTask: async ({ messageId, action }) => {

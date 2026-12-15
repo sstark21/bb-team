@@ -181,6 +181,10 @@ export type ConnectionHandlers = {
   onReset?: () => void | Promise<void>;
   onStatus?: (s: ConnectionStatus) => void;
   log?: (s: string) => void;
+  /** No frame for this long (the server pings every 30 s) means a dead socket: drop it and reconnect. Default 90 s. */
+  staleMs?: number;
+  /** Base of the reconnect backoff (tests shorten it). Default 1000 ms. */
+  backoffMs?: number;
 };
 export type ConnectionStatus = { state: "connecting" | "online" | "offline" | "stopped"; error: string | null; since: number };
 
@@ -217,6 +221,8 @@ export class RoomConnection {
   private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private queue: Promise<void> = Promise.resolve();
+  private lastFrame = Date.now();
+  private watch: ReturnType<typeof setInterval> | null = null;
   status: ConnectionStatus = { state: "connecting", error: null, since: Date.now() };
 
   constructor(
@@ -236,6 +242,7 @@ export class RoomConnection {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.unwatch();
     const ws = this.ws;
     this.ws = null;
     ws?.close(1000, "stop");
@@ -250,6 +257,34 @@ export class RoomConnection {
   private setStatus(state: ConnectionStatus["state"], error: string | null) {
     if (this.status.state !== state || this.status.error !== error) this.status = { state, error, since: Date.now() };
     this.h.onStatus?.(this.status);
+  }
+
+  private unwatch() {
+    if (this.watch) clearInterval(this.watch);
+    this.watch = null;
+  }
+
+  /**
+   * A network that drops without a close frame (sleep, Wi-Fi switch) leaves the socket
+   * "open" forever: no events arrive, yet the status says online. The server pings every
+   * 30 s, so silence longer than staleMs means the socket is dead.
+   */
+  private watchdog(ws: WsLike) {
+    this.unwatch();
+    const stale = this.h.staleMs ?? 90_000;
+    this.lastFrame = Date.now();
+    this.watch = setInterval(() => {
+      if (this.ws !== ws || Date.now() - this.lastFrame <= stale) return;
+      this.unwatch();
+      this.ws = null;
+      ws.onclose = ws.onmessage = ws.onerror = null;
+      try {
+        ws.close(4000, "silent");
+      } catch {
+        /* already dead */
+      }
+      this.retry(`no data from the server for ${Math.round(stale / 1000)} s`);
+    }, Math.max(50, Math.min(stale / 3, 10_000)));
   }
 
   private enqueue(fn: () => void | Promise<void>) {
@@ -272,7 +307,9 @@ export class RoomConnection {
     }
     this.ws = ws;
     ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: this.token, since: this.h.cursor() }));
+    this.watchdog(ws);
     ws.onmessage = (ev) => {
+      this.lastFrame = Date.now();
       let raw: unknown;
       try {
         raw = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer));
@@ -307,6 +344,7 @@ export class RoomConnection {
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.unwatch();
       if (ev.code === 4001) {
         // unauthorized, revoked or rotated: retrying fast would only hammer the server
         this.retry(`server closed the connection: ${ev.reason || "unauthorized"}`, 60_000);
@@ -322,7 +360,7 @@ export class RoomConnection {
   private retry(error: string, minDelay = 0) {
     if (this.stopped) return;
     this.setStatus("offline", error);
-    const delay = Math.max(minDelay, Math.min(30_000, 1000 * 2 ** this.attempt++));
+    const delay = Math.max(minDelay, Math.min(30_000, (this.h.backoffMs ?? 1000) * 2 ** this.attempt++));
     this.h.log?.(`room connection lost (${error}), retry in ${Math.round(delay / 1000)} s`);
     this.timer = setTimeout(() => this.open(), delay);
   }

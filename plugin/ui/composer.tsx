@@ -162,7 +162,7 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
           className="max-h-48 min-h-[1.75rem] flex-1 resize-none bg-transparent py-1 text-sm outline-none placeholder:text-muted-foreground"
         />
         <button type="button" className={btnPrimary} onClick={() => void send()} disabled={disabled || busy || (!text.trim() && !files.length)}>
-          {busy ? "…" : "Отправить"}
+          {busy ? "…" : note?.bad && (text.trim() || files.length) ? "Повторить" : "Отправить"}
         </button>
       </div>
       {note ? <div className={`mt-1 text-xs ${note.bad ? "text-destructive" : "text-muted-foreground"}`}>{note.text}</div> : null}

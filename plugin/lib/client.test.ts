@@ -104,3 +104,37 @@ test("a mention copied from a prompt is still a mention", async () => {
   expect(r.message.text).toBe("готово, @vasya");
   expect(r.message.mentions).toContain("vasya");
 });
+
+test("a socket that goes silent (half-open, no close frame) is dropped and reopened with the cursor", async () => {
+  class SilentWs {
+    static all: SilentWs[] = [];
+    onopen: ((ev: unknown) => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    sent: string[] = [];
+    closed = false;
+    constructor(_url: string) {
+      SilentWs.all.push(this);
+      setTimeout(() => this.onopen?.({}), 0);
+    }
+    send(d: string) {
+      this.sent.push(d);
+      // answer the first auth only; later silence (the network is gone, nothing is closed)
+      if (SilentWs.all[0] === this) setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "ready", me: room.memberByName("kot"), server: { version: "0.6.0", minPluginVersion: "0.6.0" }, last_event_id: 0 }) }), 0);
+    }
+    close() {
+      this.closed = true; // like a real half-open socket: no onclose follows
+    }
+  }
+  const conn = new RoomConnection(
+    "http://127.0.0.1:1",
+    "tm_x",
+    { cursor: () => 7, onEvent: () => {}, onInvocations: () => {}, staleMs: 150, backoffMs: 20 },
+    SilentWs as never,
+  ).start();
+  await until(() => SilentWs.all.length >= 2, 2000);
+  expect(SilentWs.all[0]!.closed).toBe(true);
+  expect(JSON.parse(SilentWs.all[1]!.sent[0]!).since).toBe(7);
+  conn.stop();
+});
