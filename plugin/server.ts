@@ -34,6 +34,7 @@ import {
   messageSchema,
   RoomClient,
   RoomConnection,
+  pullEvents,
   RoomHttpError,
   serverInfoSchema,
   type Channel,
@@ -162,7 +163,7 @@ export const rpcContract = defineRpcContract({
   },
   post: {
     input: z.object({ channel: z.string(), text: z.string().max(20_000), rootId: z.number().int().nullable().optional(), files: z.array(fileIn).max(10).optional() }).strict(),
-    output: z.object({ messageId: z.number(), skipped: z.array(z.object({ handle: z.string(), reason: z.string() })), invoked: z.array(z.string()) }),
+    output: z.object({ messageId: z.number(), skipped: z.array(z.object({ handle: z.string(), reason: z.string() })), invoked: z.array(z.string()), retryable: z.boolean().optional(), error: z.string().optional() }),
   },
   markRead: { input: z.object({ channel: z.string() }).strict(), output: z.object({ ok: z.boolean() }) },
   file: { input: z.object({ id: z.string() }).strict(), output: z.object({ name: z.string(), mime: z.string(), dataBase64: z.string() }) },
@@ -218,6 +219,8 @@ function loadPresets(): Promise<Record<string, PresetDef>> {
 }
 
 /** Expected refusals of page RPC calls (not handler errors). */
+/** Events fetched per request while catching up. */
+const CATCH_UP_PAGE = 500;
 const refuse = (code: "conflict" | "forbidden" | "invalid" | "not_found", message: string) => new Refusal({ code, message });
 const asRefusal = (e: unknown) => (e instanceof RoomHttpError && e.permanent ? refuse(e.status === 404 ? "not_found" : e.status === 403 ? "forbidden" : e.status === 409 ? "conflict" : "invalid", e.message) : e);
 
@@ -503,6 +506,35 @@ export default function teamPlugin(bb: BbPluginApi) {
 
   // ---------------------------------------------------------------- sync
 
+  /**
+   * Apply what the room has beyond our cursor (a message whose reply was lost may be there already).
+   * Runs in the socket's own queue, so it never overlaps the events that arrive live; applyEvent
+   * skips ids at or below the cursor, so nothing is applied or pushed twice.
+   */
+  async function catchUp() {
+    if (!client) return;
+    const pull = () => pullEvents(client!, () => cursor, applyEvent, CATCH_UP_PAGE);
+    await (conn ? conn.run(pull) : pull());
+  }
+
+  /**
+   * A post failed for a reason that may pass (timeout, network, 429, 5xx): the room may have
+   * stored the message although the reply was lost. Catch up so it shows, and say so.
+   */
+  async function recoverLostPost(e: unknown) {
+    log("warn", `post failed (${errText(e)}); the message may or may not have arrived`);
+    const before = cursor;
+    let landed = false;
+    try {
+      await catchUp();
+      landed = cursor > before;
+    } catch {
+      /* still offline */
+    }
+    const hint = landed ? "Лента обновлена: проверьте, не дошло ли сообщение, прежде чем повторять." : "Текст сохранён в поле.";
+    return { messageId: 0, retryable: true, error: `Не отправлено: ${errText(e)}. ${hint}` };
+  }
+
   /** Full reload from REST: directory, the last messages of every channel, calls. */
   async function resync() {
     if (!client) return;
@@ -759,8 +791,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         if (!client) return;
         await runs.recover();
         if (conn?.status.state === "online") return;
-        const { events } = await client.events(cursor, 500);
-        for (const e of events) await applyEvent(e);
+        await catchUp();
         for (const inv of (await client.pending()).invocations) await runs.take(inv);
       };
       await new Promise<void>((resolve) => {
@@ -995,7 +1026,8 @@ export default function teamPlugin(bb: BbPluginApi) {
         changed();
         return { messageId: r.message.id, skipped: r.skipped, invoked: r.invocations.map((i) => agentById(i.agent_id)?.handle ?? i.agent_id) };
       } catch (e) {
-        throw asRefusal(e);
+        if (e instanceof Refusal || (e instanceof RoomHttpError && e.permanent)) throw asRefusal(e);
+        return { ...(await recoverLostPost(e)), skipped: [], invoked: [] };
       }
     },
     setTask: async ({ messageId, action }) => {

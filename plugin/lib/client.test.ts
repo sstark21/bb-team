@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
-import { RoomClient, RoomConnection, RoomHttpError, type Invocation, type RoomEvent } from "./client";
+import { pullEvents, RoomClient, RoomConnection, RoomHttpError, type Invocation, type RoomEvent } from "./client";
 
 let dir: string;
 let room: Room;
@@ -103,4 +103,68 @@ test("a mention copied from a prompt is still a mention", async () => {
   const r = await new RoomClient(srv.url, room.addMember("petya").token).post({ channel: "general", text: "готово, @\u200Bvasya" });
   expect(r.message.text).toBe("готово, @vasya");
   expect(r.message.mentions).toContain("vasya");
+});
+
+test("a socket that goes silent (half-open, no close frame) is dropped and reopened with the cursor", async () => {
+  class SilentWs {
+    static all: SilentWs[] = [];
+    onopen: ((ev: unknown) => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    sent: string[] = [];
+    closed = false;
+    constructor(_url: string) {
+      SilentWs.all.push(this);
+      setTimeout(() => this.onopen?.({}), 0);
+    }
+    send(d: string) {
+      this.sent.push(d);
+      // answer the first auth only; later silence (the network is gone, nothing is closed)
+      if (SilentWs.all[0] === this) setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "ready", me: room.memberByName("kot"), server: { version: "0.6.0", minPluginVersion: "0.6.0" }, last_event_id: 0 }) }), 0);
+    }
+    close() {
+      this.closed = true; // like a real half-open socket: no onclose follows
+    }
+  }
+  const conn = new RoomConnection(
+    "http://127.0.0.1:1",
+    "tm_x",
+    { cursor: () => 7, onEvent: () => {}, onInvocations: () => {}, staleMs: 150, backoffMs: 20 },
+    SilentWs as never,
+  ).start();
+  await until(() => SilentWs.all.length >= 2, 2000);
+  expect(SilentWs.all[0]!.closed).toBe(true);
+  expect(JSON.parse(SilentWs.all[1]!.sent[0]!).since).toBe(7);
+  conn.stop();
+});
+
+test("catch-up reads every page (>500 missed events) and applies each event once, even next to the live queue", async () => {
+  const total = 1234;
+  const all = Array.from({ length: total }, (_, i) => ({ id: i + 1 }) as unknown as RoomEvent);
+  const fake = {
+    events: async (since: number, limit = 500) => {
+      await Bun.sleep(1); // lets a live handler interleave
+      const events = all.filter((e) => e.id > since).slice(0, limit);
+      return { events, more: all.some((e) => e.id > since + events.length), last_event_id: total };
+    },
+  };
+  let cursor = 0;
+  const applied: number[] = [];
+  // like applyEvent: skip what the cursor has passed, then advance it
+  const apply = async (e: RoomEvent) => {
+    if (e.id <= cursor) return;
+    applied.push(e.id);
+    await Bun.sleep(0);
+    cursor = e.id;
+  };
+  // a connection whose queue also delivers live events 1..700 while catch-up runs
+  const conn = new RoomConnection("http://127.0.0.1:1", "tm_x", { cursor: () => cursor, onEvent: apply, onInvocations: () => {} }, class {} as never);
+  const live = conn.run(async () => {
+    for (const e of all.slice(0, 700)) await apply(e);
+  });
+  const caught = conn.run(() => pullEvents(fake, () => cursor, apply, 500));
+  await Promise.all([live, caught]);
+  expect(cursor).toBe(total);
+  expect(applied).toEqual(all.map((e) => e.id)); // each once, in order, cursor never moved back
 });
