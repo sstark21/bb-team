@@ -11,6 +11,7 @@ import { btn, errText, type Mentionable } from "./ui/common";
 import { Composer } from "./ui/composer";
 import { Feed } from "./ui/feed";
 import { ThreadPanel } from "./ui/thread";
+import { UpdateBanner, UpdateFooter } from "./ui/update";
 
 function useTeamState(channel: string) {
   const rpc = useRpc<typeof rpcContract>();
@@ -133,6 +134,7 @@ function TeamPage({ subPath }: { subPath: string }) {
             ⚙ Мои агенты
           </button>
         </Section>
+        <UpdateFooter update={data.update} rpc={rpc} reload={load} />
       </aside>
 
       {agentsOpen ? (
@@ -152,7 +154,7 @@ function TeamPage({ subPath }: { subPath: string }) {
               ) : null}
             </div>
           </div>
-          {data.upgradeNeeded ? <div className="bg-yellow-500/10 px-4 py-1 text-xs">Сервер ждёт более новую версию плагина: bb plugin update team</div> : null}
+          <UpdateBanner update={data.update} upgradeNeeded={data.upgradeNeeded} minVersion={data.server?.minPluginVersion ?? null} rpc={rpc} reload={load} />
           <div className="min-h-0 flex-1 overflow-y-auto px-2">
             <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} tasks={data.tasks} agents={myAgents} linear={data.linear} meId={data.me?.id} />
           </div>

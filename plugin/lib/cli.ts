@@ -6,6 +6,7 @@ import { cliCommand, defineCli, PluginCliError, type PluginCliRegistration } fro
 import type { ConnectionStatus, Member, Message, PostResult, ServerInfo } from "./client";
 import { TASK_ACTIONS, type TaskAction } from "./protocol";
 import type { RunRow } from "./runs";
+import type { UpdateView } from "./update";
 
 export type CliDeps = {
   envFile: string;
@@ -38,7 +39,20 @@ export type CliDeps = {
   assign: (messageId: number, handle: string) => Promise<{ message: { id: number } }>;
   /** A person turns a chat message into a Linear issue (their own Linear key). */
   createIssue: (messageId: number, team: string | null, title: string | null) => Promise<{ identifier: string; url: string; replyId: number | null }>;
+  /** Self-update to the version the room serves. */
+  update: { view: () => UpdateView; check: () => Promise<UpdateView>; apply: () => Promise<string>; setAuto: (on: boolean) => Promise<void> };
 };
+
+const SOURCE_TEXT = { archive: "server archive (updates itself)", git: "git (bb plugin update, not past the server's version)", dev: "dev checkout (git pull)", other: "other source" } as const;
+export function updateText(v: UpdateView): string {
+  return [
+    `plugin ${v.installed}   room serves ${v.recommended ?? "-"}   source: ${SOURCE_TEXT[v.source]}`,
+    `state: ${v.state}${v.target && v.state !== "current" ? ` → ${v.target}` : ""}${v.queued ? " (waits until the plugin is free)" : ""}`,
+    `automatic updates: ${v.auto ? "on" : "off"}`,
+    ...(v.note ? [`note: ${v.note}`] : []),
+    ...(v.result ? [`last: ${v.result.ok ? "ok" : "failed"} ${time(v.result.at)} ${v.result.text}`] : []),
+  ].join("\n");
+}
 
 /** Agents a chat call started never act as the person: no posts, no issues. */
 async function refuseInTeamThread(d: CliDeps, ctx: { threadId?: string | null; cwd?: string | null }, what: string, hint: string) {
@@ -78,6 +92,8 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
           } catch (e) {
             lines.push(`integrations: ${e instanceof Error ? e.message : String(e)}`);
           }
+          const u = d.update.view();
+          if (u.state === "available" || u.state === "dev" || u.state === "updating") lines.push(`update: ${u.state} → ${u.target} (bb team update)`);
           const runs = d.recentRuns();
           if (runs.length) lines.push("recent calls of my agents:", ...runs.map((r) => `  ${r.invocation_id} ${r.status.padEnd(8)} ${time(r.created_at)} thread ${r.thread_id ?? "-"}`));
           return ok(lines.join("\n"));
@@ -170,6 +186,26 @@ export function teamCli(d: CliDeps): PluginCliRegistration {
           if (!Number.isInteger(id) || id < 1) throw new PluginCliError("usage: bb team issue <message id> [--team KEY] [--title …]");
           const r = await d.createIssue(id, options.team ?? null, options.title ?? null);
           return ok(`${r.identifier} ${r.url}${r.replyId ? `\nlinked in the chat thread (message ${r.replyId})` : "\nthe chat reply was not posted"}`);
+        },
+      }),
+      update: cliCommand({
+        summary: "Plugin version vs the one the room serves; --now updates, --auto on|off",
+        options: {
+          check: { type: "boolean", description: "Check now (a git install asks its repository)" },
+          now: { type: "boolean", description: "Update now (waits for a post or an agent call in progress)" },
+          auto: { type: "string", description: "Automatic updates: on | off" },
+        },
+        run: async ({ options }, ctx) => {
+          if (options.now || options.auto) await refuseInTeamThread(d, ctx, "bb team update", "Updating the plugin is the person's action.");
+          const out: string[] = [];
+          if (options.auto !== undefined) {
+            if (options.auto !== "on" && options.auto !== "off") throw new PluginCliError("usage: bb team update --auto on|off");
+            await d.update.setAuto(options.auto === "on");
+          }
+          if (options.check) await d.update.check();
+          if (options.now) out.push(await d.update.apply());
+          out.push(updateText(d.update.view()));
+          return ok(out.join("\n"));
         },
       }),
       reconnect: cliCommand({

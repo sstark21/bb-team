@@ -9,7 +9,8 @@
       "DOM"
     ],
     "types": [
-      "node"
+      "node",
+      "bun"
     ],
     "noEmit": true,
     "skipLibCheck": true,

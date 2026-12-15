@@ -4,7 +4,7 @@
 // /api/ws authenticates with its first message {type:"auth", token, since}
 // so the token never lands in a URL or proxy log.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
@@ -38,6 +38,21 @@ const num = (v: string | null) => (v && /^\d+$/.test(v) ? Number(v) : undefined)
 
 export const LINEAR_HOOK_PATH = "/api/hooks/linear";
 
+/**
+ * The version in plugin/package.json when this server can serve the plugin archive
+ * (the image ships the archive and that package.json; a server run from the repository
+ * packs plugin/ itself), else null.
+ */
+export function servedPluginVersion(root: string): string | null {
+  if (!existsSync(join(root, "team-plugin.tar.gz")) && !existsSync(join(root, "plugin", "server.ts"))) return null;
+  try {
+    const v = (JSON.parse(readFileSync(join(root, "plugin", "package.json"), "utf8")) as { version?: unknown }).version;
+    return typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number }): RoomServer {
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
   mkdirSync(join(opts.dataDir, "files"), { recursive: true });
@@ -58,7 +73,10 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       oldest.close(4002, "too many unauthenticated connections");
     }
   };
-  const info = () => ({ version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION, instance: room.instance() });
+  const pluginRoot = join(import.meta.dir, "..", "..");
+  /** The version of the plugin this server serves: members update to it, not to whatever main has. */
+  const pluginVersion = servedPluginVersion(pluginRoot);
+  const info = () => ({ version: SERVER_VERSION, minPluginVersion: MIN_PLUGIN_VERSION, instance: room.instance(), pluginVersion });
   const linearSecret = opts.linearSecret?.trim() || null;
   room.linearWebhook = !!linearSecret;
   const now = opts.now ?? Date.now;
@@ -148,7 +166,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
   let archive: string | null | undefined;
   const pluginArchive = (): string | null => {
     if (archive !== undefined) return archive;
-    const root = join(import.meta.dir, "..", "..");
+    const root = pluginRoot;
     const built = join(root, "team-plugin.tar.gz");
     if (existsSync(built)) return (archive = built);
     if (!existsSync(join(root, "plugin", "server.ts"))) return (archive = null);

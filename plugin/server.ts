@@ -60,10 +60,14 @@ import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/r
 import { findTurn, type TurnEvent } from "./lib/turns";
 import { issueDraft, issueReply } from "./lib/issue";
 import { linkData, pageCard, Unfurler, type GithubAuth, type PageCard } from "./lib/unfurl";
+import { UPDATE_ACTIONS, Updater, updateViewSchema } from "./lib/update";
+import { bbUpdatePorts } from "./lib/update-bb";
 
 export const PLUGIN_VERSION: string = pkg.version;
 export const TEAM_DIR = join(homedir(), ".bb", "plugins", "team");
 export const ENV_FILE = process.env.TEAM_ENV_FILE || join(TEAM_DIR, "team.env");
+/** Archive installs of the plugin: the unpacked server archive and the releases the self-update installs. */
+export const MANAGED_DIR = join(homedir(), ".bb", "team-plugin");
 
 /** guard/guard.cjs of this plugin, next to server.ts or one level above dist/server.js. */
 function guardSource(): string {
@@ -150,6 +154,8 @@ export const teamStateSchema = z.object({
   tasks: z.array(pageTaskSchema),
   /** Whether this person can turn a message into a Linear issue (has LINEAR_API_KEY). */
   linear: z.boolean(),
+  /** Self-update: the version the room serves, the button, the last result. */
+  update: updateViewSchema,
 });
 export type PageCardData = z.infer<typeof pageCardSchema>;
 export type PageTask = z.infer<typeof pageTaskSchema>;
@@ -201,6 +207,7 @@ export const rpcContract = defineRpcContract({
   requestAccess: { input: z.object({ handle: z.string(), messageId: z.number().int() }).strict(), output: message },
   /** The owner opens their agent for the team (from the access request in the channel). */
   openAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
+  update: { input: z.object({ action: z.enum(UPDATE_ACTIONS) }).strict(), output: z.object({ message: z.string(), update: updateViewSchema }) },
 });
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -268,6 +275,7 @@ export default function teamPlugin(bb: BbPluginApi) {
   let cursor = 0;
   let lastPublish = 0;
   let publishTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
   let lastLogPrune = 0;
 
   const log = (kind: string, text: string) => {
@@ -281,7 +289,8 @@ export default function teamPlugin(bb: BbPluginApi) {
 
   /** Tell open pages to refetch; coalesced to at most ~4 per second. */
   const changed = () => {
-    if (publishTimer) return;
+    // a replaced generation (after a self-update) has no realtime channel any more
+    if (publishTimer || disposed) return;
     const wait = Math.max(0, 250 - (Date.now() - lastPublish));
     publishTimer = setTimeout(() => {
       publishTimer = null;
@@ -482,6 +491,37 @@ export default function teamPlugin(bb: BbPluginApi) {
     log,
     changed,
   });
+
+  // ---------------------------------------------------------------- self-update
+
+  /** Posts from the page or the CLI in flight: a self-update waits for them. */
+  let sending = 0;
+  const whileSending = async <T>(fn: () => Promise<T>): Promise<T> => {
+    sending++;
+    try {
+      return await fn();
+    } finally {
+      sending--;
+    }
+  };
+  const updater = new Updater({
+    ...bbUpdatePorts(bb),
+    installed: PLUGIN_VERSION,
+    packageName: pkg.name,
+    managedRoot: MANAGED_DIR,
+    home: homedir(),
+    kv: bb.storage.kv,
+    recommended: () => snap.server?.pluginVersion,
+    download: () => {
+      if (!client) throw new Error("нет подключения к комнате");
+      return client.pluginArchive();
+    },
+    busy: () => (sending ? "sending" : runs.busy()),
+    changed,
+    log,
+  });
+  void updater.start().catch((e) => log("update", `start: ${errText(e)}`));
+  bb.onDispose(() => updater.stop());
 
   // Any of these may settle a call; each call is settled only by its own turn (see Runs.check).
   bb.events.on("thread.idle", ({ thread }) => runs.check(thread.id));
@@ -777,10 +817,13 @@ export default function teamPlugin(bb: BbPluginApi) {
       };
       await new Promise<void>((resolve) => {
         const timer = setInterval(() => void tick().catch((e) => bb.log.info(`tick: ${errText(e)}`)), 60_000);
+        // the first automatic update at least a minute after start: calls recovered by then count as busy
+        const updates = setInterval(() => void updater.tick().catch((e) => bb.log.info(`update: ${errText(e)}`)), 60_000);
         signal.addEventListener(
           "abort",
           () => {
             clearInterval(timer);
+            clearInterval(updates);
             conn?.stop();
             resolve();
           },
@@ -790,6 +833,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     },
   });
   bb.onDispose(() => {
+    disposed = true;
     if (publishTimer) clearTimeout(publishTimer);
     publishTimer = null;
     conn?.stop();
@@ -985,6 +1029,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         cards,
         tasks,
         linear: !!integrationEnv().linear,
+        update: updater.view(),
       };
     },
     unread: async () => {
@@ -1009,7 +1054,7 @@ export default function teamPlugin(bb: BbPluginApi) {
       const task = taskOf(rootId);
       return { messages: raw.map((m) => pageMessage(m)), invocations: invs, cards: cardsFor(raw), task: task ? pageTask(task) : null };
     },
-    post: async ({ channel, text, rootId, files }) => {
+    post: ({ channel, text, rootId, files }) => whileSending(async () => {
       const c = needClient();
       try {
         const ids: string[] = [];
@@ -1028,7 +1073,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         if (e instanceof Refusal || (e instanceof RoomHttpError && e.permanent)) throw asRefusal(e);
         return { ...(await recoverLostPost(e)), skipped: [], invoked: [] };
       }
-    },
+    }),
     setTask: async ({ messageId, action }) => {
       const c = needClient();
       try {
@@ -1143,6 +1188,23 @@ export default function teamPlugin(bb: BbPluginApi) {
       await connect();
       return { message: "переподключаюсь" };
     },
+    update: async ({ action }) => {
+      try {
+        let msg = "";
+        if (action === "check") {
+          const v = await updater.check(true);
+          msg = v.state === "available" ? `доступна версия ${v.target}` : (v.note ?? `последняя версия: ${v.installed}`);
+        } else if (action === "apply") msg = await updater.apply();
+        else if (action === "dismiss") await updater.dismiss();
+        else {
+          await updater.setAuto(action === "auto-on");
+          msg = action === "auto-on" ? "буду обновлять автоматически" : "автоматически обновлять не буду";
+        }
+        return { message: msg, update: updater.view() };
+      } catch (e) {
+        throw refuse("invalid", errText(e));
+      }
+    },
   });
 
   // ---------------------------------------------------------------- CLI
@@ -1175,12 +1237,19 @@ export default function teamPlugin(bb: BbPluginApi) {
       },
       author: authorOf,
       agentHandle: (id) => agentById(id)?.handle ?? id,
-      post: async (channel, text, root) => {
-        if (!client) throw new Error("not configured: see bb team status");
-        const r = await client.post({ channel, text, root_id: root });
-        upsertMessage(r.message);
-        changed();
-        return r;
+      post: (channel, text, root) =>
+        whileSending(async () => {
+          if (!client) throw new Error("not configured: see bb team status");
+          const r = await client.post({ channel, text, root_id: root });
+          upsertMessage(r.message);
+          changed();
+          return r;
+        }),
+      update: {
+        view: () => updater.view(),
+        check: () => updater.check(true),
+        apply: () => updater.apply(),
+        setAuto: (on) => updater.setAuto(on),
       },
       insideTeamThread,
       insideTeamWorkspace,

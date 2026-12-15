@@ -40,7 +40,18 @@ export const RUNS_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS runs_conv ON runs (conv_key, status)`,
 ];
 
-export type RunStatus = "waiting" | "starting" | "running" | "replying" | "done" | "failed";
+export const RUN_STATUSES = ["waiting", "starting", "running", "replying", "done", "failed"] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
+/** A call this bb took and has not finished: queued behind its conversation, starting, running, posting its answer. */
+export const OPEN_RUN_STATUSES = ["waiting", "starting", "running", "replying"] as const satisfies readonly RunStatus[];
+/**
+ * Replacing the plugin now would cut the call (a self-update waits): being started, an agent
+ * turn in progress, its answer being posted. A turn waiting for the owner's approval does not
+ * count (it may wait for days), nor a call queued behind another one (recovery restarts it).
+ */
+export const BUSY_RUN_STATUSES = ["starting", "running", "replying"] as const satisfies readonly RunStatus[];
+export type BusyReason = "sending" | "claiming" | (typeof BUSY_RUN_STATUSES)[number];
+const sqlList = (xs: readonly string[]) => xs.map((x) => `'${x}'`).join(", ");
 export type RunRow = {
   invocation_id: string;
   conv_key: string;
@@ -168,6 +179,12 @@ export class Runs {
   /** The call a thread is answering right now (for team_post). */
   activeOn(threadId: string): RunRow | null {
     return (this.d.db.prepare(`SELECT * FROM runs WHERE thread_id = ? AND status = 'running' ORDER BY created_at LIMIT 1`).get(threadId) as RunRow | undefined) ?? null;
+  }
+  /** Why the plugin must not be replaced now (see BUSY_RUN_STATUSES), or null. */
+  busy(): BusyReason | null {
+    if (this.claiming.size || this.chains.size) return "claiming";
+    const r = this.d.db.prepare(`SELECT status FROM runs WHERE status IN (${sqlList(BUSY_RUN_STATUSES)}) AND NOT (status = 'running' AND needs_owner = 1) LIMIT 1`).get() as { status: BusyReason } | undefined;
+    return r?.status ?? null;
   }
   recent(limit = 10): RunRow[] {
     return this.d.db.prepare(`SELECT * FROM runs ORDER BY created_at DESC LIMIT ?`).all(limit) as RunRow[];
@@ -689,7 +706,7 @@ export class Runs {
         continue;
       }
       if (this.now() - inv.updated_at < ORPHAN_MS) continue;
-      if (local && ["waiting", "starting", "running", "replying"].includes(local.status)) continue;
+      if (local && (OPEN_RUN_STATUSES as readonly string[]).includes(local.status)) continue;
       if (local && (local.status === "done" || local.status === "failed") && local.posted_id) {
         // answered here, only the status update was lost
         try {

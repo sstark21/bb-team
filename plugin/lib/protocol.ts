@@ -95,7 +95,11 @@ export const taskSchema = z.object({
 });
 export const TASK_ACTIONS = ["take", "start", "done", "drop"] as const;
 export type TaskAction = (typeof TASK_ACTIONS)[number];
-export const serverInfoSchema = z.object({ version: z.string(), minPluginVersion: z.string(), instance: z.string().optional() });
+/**
+ * pluginVersion: the version of the plugin archive this server serves (GET /api/plugin.tar.gz),
+ * the one members should run; null when the server has no archive, absent before server 0.6.1.
+ */
+export const serverInfoSchema = z.object({ version: z.string(), minPluginVersion: z.string(), instance: z.string().optional(), pluginVersion: z.string().nullable().optional() });
 
 /**
  * Integrations the room admin configured (`team-admin linear …`, `team-admin share …`):
