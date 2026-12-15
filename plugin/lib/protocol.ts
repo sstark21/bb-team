@@ -173,6 +173,12 @@ export type PostInput = { channel: string; text: string; root_id?: number | null
  * under every answer. A guest cannot run commands, commit, push or open a PR.
  */
 export const GUEST_RESULT_NOTE = "Вызов коллеги: результат — патч (незакоммиченные правки в копии репозитория хозяина), а не коммит, PR или прогон тестов. Применить патч, запустить тесты и открыть PR может только хозяин.";
+/** The answer of a guest call with the note under it; the answer is cut so the note always fits in a message. */
+export function guestReply(text: string, guest: boolean): string {
+  if (!guest) return text;
+  const note = `\n\n_${GUEST_RESULT_NOTE}_`;
+  return `${text.length + note.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT - note.length - 1)}…` : text}${note}`;
+}
 export const GUEST_STATUS_NOTE = "результат будет патчем, без коммита, PR и тестов";
 
 // ------------------------------------------------------------------ file types

@@ -277,7 +277,8 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     }
     if (m === "POST" && (mm = p.match(/^\/api\/agents\/([a-z0-9_.-]+)\/access-request$/))) {
       const b = await body();
-      return json(room.requestAgentAccess(me, mm[1]!, typeof b.channel === "string" ? b.channel : "general"));
+      if (typeof b.channel !== "string" || !b.channel) throw new RoomError(400, "channel is required");
+      return json(room.requestAgentAccess(me, mm[1]!, b.channel, typeof b.root_id === "number" ? b.root_id : null));
     }
     if ((mm = p.match(/^\/api\/agents\/([a-z0-9_.-]+)$/))) {
       if (m === "PATCH") {

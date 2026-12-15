@@ -21,7 +21,7 @@ import type { Directory, LocalAgentConfig, RunMode } from "./agent";
 import { buildPrompt, channelReply, conversationKey, execution, extraProjects, GUEST_PROVIDER, namedRepo, noFileMentions, repoOfKey, repoSlug, runMode, scrubSecrets } from "./agent";
 import type { GuestCopies } from "./guest";
 import { RoomHttpError, type Agent, type Invocation, type Member, type Message, type RoomPort } from "./client";
-import { GUEST_RESULT_NOTE, guessMime } from "./protocol";
+import { guessMime, guestReply } from "./protocol";
 import type { TurnState } from "./turns";
 import type { LinkData } from "./unfurl";
 
@@ -567,7 +567,7 @@ export class Runs {
     try {
       if (!posted) {
         if (!agent) throw new RoomHttpError(404, "agent is gone");
-        const text = r.outcome === "failed" ? `⚠️ Не получилось: ${r.reply}` : `${r.reply ?? ""}${runMode(inv) === "guest" ? `\n\n_${GUEST_RESULT_NOTE}_` : ""}`;
+        const text = r.outcome === "failed" ? `⚠️ Не получилось: ${r.reply}` : guestReply(r.reply ?? "", runMode(inv) === "guest");
         const res = await room.post({ channel: inv.channel_id, root_id: inv.root_id, as_agent: agent.handle, invocation_id: inv.id, final: true, text });
         posted = res.message.id;
         this.set(inv.id, { posted_id: posted });

@@ -198,7 +198,7 @@ export const rpcContract = defineRpcContract({
   reconnect: { input: z.object({}).strict(), output: message },
   cancel: { input: z.object({ invocationId: z.string() }).strict(), output: message },
   /** A colleague asks the owner of a closed agent to open it. */
-  requestAccess: { input: z.object({ handle: z.string(), channel: z.string().optional() }).strict(), output: message },
+  requestAccess: { input: z.object({ handle: z.string(), messageId: z.number().int() }).strict(), output: message },
   /** The owner opens their agent for the team (from the access request in the channel). */
   openAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
 });
@@ -1106,10 +1106,14 @@ export default function teamPlugin(bb: BbPluginApi) {
       changed();
       return { message: `@${handle} удалён` };
     },
-    requestAccess: async ({ handle, channel }) => {
+    requestAccess: async ({ handle, messageId }) => {
       const c = needClient();
+      // the ask goes where the notice is: its channel and thread
+      const m = await findMessage(messageId);
+      const ch = m ? channelById(m.channel_id) : undefined;
+      if (!m || !ch) throw refuse("not_found", `сообщение ${messageId} не найдено`);
       try {
-        const r = await c.requestAccess(handle, channel);
+        const r = await c.requestAccess(handle, ch.name, m.root_id);
         if (r.already_open) return { message: `@${handle} уже открыт для команды: напишите ему ещё раз` };
         if (r.duplicate) return { message: "Просьба уже отправлена хозяину (повтор не чаще раза в час)" };
         return { message: "Просьба отправлена: хозяин увидит её в канале" };

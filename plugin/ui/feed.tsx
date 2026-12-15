@@ -146,7 +146,7 @@ function CancelButton({ id, rpc }: { id: string; rpc: Rpc }) {
 
 
 /** The way out of «агент закрыт»: ask the owner (a colleague) or open the agent (the owner). */
-function AccessActions({ a, rpc }: { a: NonNullable<PageMessage["access"]>; rpc: Rpc }) {
+function AccessActions({ a, rpc, messageId }: { a: NonNullable<PageMessage["access"]>; rpc: Rpc; messageId: number }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const run = async (call: () => Promise<{ message: string }>) => {
@@ -167,7 +167,7 @@ function AccessActions({ a, rpc }: { a: NonNullable<PageMessage["access"]>; rpc:
   return (
     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
       {mayAsk ? (
-        <button type="button" disabled={busy} className={btnPrimary} onClick={() => void run(() => rpc.call("requestAccess", { handle: a.agent }))}>
+        <button type="button" disabled={busy} className={btnPrimary} onClick={() => void run(() => rpc.call("requestAccess", { handle: a.agent, messageId }))}>
           Попросить доступ
         </button>
       ) : null}
@@ -243,7 +243,7 @@ export function MessageView({
           ) : null}
           {issue ? <IssueDialog rpc={rpc} messageId={m.id} onClose={() => setIssue(false)} /> : null}
           {m.text ? <Markdown content={m.text} className="text-sm [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto" /> : null}
-          {m.access ? <AccessActions a={m.access} rpc={rpc} /> : null}
+          {m.access ? <AccessActions a={m.access} rpc={rpc} messageId={m.id} /> : null}
           <div className="flex min-w-0 flex-col gap-1 empty:hidden">
             <LinkCards refs={m.refs} cards={cards} />
           </div>

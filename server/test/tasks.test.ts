@@ -122,14 +122,14 @@ describe("claiming a call not from the owner", () => {
   };
 
   test("a plugin without the guard, or without a version, never gets it", () => {
-    for (const version of [null, "0.5.0"]) {
+    for (const version of [null, "0.5.0", "0.6.1"]) {
       const inv = guestCall();
       const res = room.claimInvocation(kot.member, inv.id, "seat-old-1", version);
       expect(res.claimed).toBe(false);
       expect(room.invocation(inv.id)).toMatchObject({ status: "failed" });
       expect(room.invocation(inv.id)!.error).toContain("старый плагин");
     }
-    expect(room.claimInvocation(kot.member, guestCall().id, "seat-new-1", "0.6.0").claimed).toBe(true);
+    expect(room.claimInvocation(kot.member, guestCall().id, "seat-new-1", "0.7.0").claimed).toBe(true);
     // the owner's own call still goes to an old plugin
     expect(room.claimInvocation(kot.member, post(kot, "@kot-dev свой").invocations[0]!.id).claimed).toBe(true);
   });
@@ -137,10 +137,10 @@ describe("claiming a call not from the owner", () => {
   test("queued before the switch was turned off, it is closed instead of handed out; version travels over HTTP", async () => {
     const inv = guestCall();
     room.guestCalls = false;
-    const res = await call(kot, "POST", `/api/invocations/${inv.id}/claim`, { seat: "seat-new-1", version: "0.6.0" });
+    const res = await call(kot, "POST", `/api/invocations/${inv.id}/claim`, { seat: "seat-new-1", version: "0.7.0" });
     expect(await res.json()).toMatchObject({ claimed: false, invocation: { status: "failed", error: "вызовы чужих агентов выключены администратором" } });
     const on = guestCall();
-    const ok = await call(kot, "POST", `/api/invocations/${on.id}/claim`, { seat: "seat-new-1", version: "0.6.0" });
+    const ok = await call(kot, "POST", `/api/invocations/${on.id}/claim`, { seat: "seat-new-1", version: "0.7.0" });
     expect(await ok.json()).toMatchObject({ claimed: true });
   });
 
