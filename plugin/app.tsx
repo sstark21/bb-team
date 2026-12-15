@@ -154,13 +154,13 @@ function TeamPage({ subPath }: { subPath: string }) {
           </div>
           {data.upgradeNeeded ? <div className="bg-yellow-500/10 px-4 py-1 text-xs">Сервер ждёт более новую версию плагина: bb plugin update team</div> : null}
           <div className="min-h-0 flex-1 overflow-y-auto px-2">
-            <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} tasks={data.tasks} agents={myAgents} linear={data.linear} />
+            <Feed messages={data.messages} invocations={data.invocations} cards={data.cards} rpc={rpc} onOpenThread={setThreadId} tasks={data.tasks} agents={myAgents} linear={data.linear} meId={data.me?.id} />
           </div>
           <Composer rpc={rpc} channel={data.channel} rootId={null} mentionables={mentionables} disabled={disabled} placeholder={`Написать в #${data.channel}… (@ — упомянуть человека или агента)`} />
         </main>
       )}
       {threadId !== null && !agentsOpen ? (
-        <ThreadPanel rpc={rpc} rootId={threadId} channel={data.channel} mentionables={mentionables} disabled={disabled} onClose={() => setThreadId(null)} version={version} agents={myAgents} linear={data.linear} />
+        <ThreadPanel rpc={rpc} rootId={threadId} channel={data.channel} mentionables={mentionables} disabled={disabled} onClose={() => setThreadId(null)} version={version} agents={myAgents} linear={data.linear} meId={data.me?.id} />
       ) : null}
     </div>
   );

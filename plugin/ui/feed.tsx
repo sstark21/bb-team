@@ -1,11 +1,13 @@
-// Messages: file chips, one message, the feed.
+// Messages: file chips, one message as a chat bubble, the feed with series and date separators.
 import { useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { Markdown } from "@get-bb/plugin-sdk/app";
 import { isMarkdownFile } from "../lib/protocol";
 import type { PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
 import { AssignButton, TaskChip } from "./tasks";
 import { IssueDialog, LinkCards } from "./cards";
-import { day, invocationText, plural, sizeText, time, type FileMeta, type Rpc } from "./common";
+import { dayLabel, nameHue, seriesPositions, type Position } from "../lib/bubbles";
+import { invocationText, plural, sizeText, time, type FileMeta, type Rpc } from "./common";
 
 const fileCache = new Map<string, Promise<{ name: string; mime: string; dataBase64: string }>>();
 function fetchFile(rpc: Rpc, id: string) {
@@ -33,7 +35,7 @@ function MarkdownCard({ f, rpc, download, busy }: { f: FileMeta; rpc: Rpc; downl
     }
   };
   return (
-    <div className="w-full max-w-2xl rounded-md border border-border text-xs">
+    <div className="min-w-0 max-w-full rounded-md border border-border bg-background/60 text-xs sm:min-w-64">
       <div className="flex items-center gap-2 px-2 py-1">
         <span aria-hidden>📝</span>
         <span className="max-w-[16rem] truncate font-medium">{f.name}</span>
@@ -52,7 +54,7 @@ function MarkdownCard({ f, rpc, download, busy }: { f: FileMeta; rpc: Rpc; downl
       {tooBig ? <div className="border-t border-border px-2 py-1 text-muted-foreground">Файл больше 512 КБ: просмотр отключён, скачайте его.</div> : null}
       {open ? (
         <div className="max-h-96 overflow-y-auto border-t border-border px-3 py-2">
-          {err ? <span className="text-destructive">{err}</span> : text === null ? <span className="text-muted-foreground">загружаю…</span> : <Markdown content={text} className="text-sm [overflow-wrap:anywhere]" />}
+          {err ? <span className="text-destructive">{err}</span> : text === null ? <span className="text-muted-foreground">загружаю…</span> : <Markdown content={text} className="text-sm [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto" />}
         </div>
       ) : null}
     </div>
@@ -108,11 +110,15 @@ function FileChip({ f, rpc }: { f: FileMeta; rpc: Rpc }) {
 
 // ------------------------------------------------------------------ messages
 
-function Avatar({ name, kind }: { name: string; kind: PageMessage["author_kind"] }) {
+/** A stable per-person colour built from the theme: the hue is the person's, the lightness follows the theme's foreground. */
+const hueVar = (id: string) => ({ "--h": String(nameHue(id)) }) as CSSProperties;
+const nameColor = "[color:color-mix(in_srgb,hsl(var(--h)_75%_50%)_60%,var(--foreground))]";
+const avatarColor = "[background:color-mix(in_srgb,hsl(var(--h)_75%_50%)_22%,var(--card))] [color:color-mix(in_srgb,hsl(var(--h)_75%_50%)_60%,var(--foreground))]";
+
+function Avatar({ name, kind, id }: { name: string; kind: PageMessage["author_kind"]; id: string }) {
   const letter = name.replace(/^@/, "").slice(0, 1).toUpperCase();
-  const cls = kind === "agent" ? "bg-primary/15 text-primary" : kind === "app" ? "bg-violet-500/15 text-violet-700 dark:text-violet-300" : "bg-muted text-foreground";
   return (
-    <div className={`flex size-8 shrink-0 items-center justify-center rounded-md text-sm font-semibold ${cls}`} aria-hidden>
+    <div style={hueVar(`${kind}:${id}`)} className={`flex size-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold ${avatarColor}`} aria-hidden>
       {kind === "agent" ? "✦" : kind === "app" ? "◇" : letter}
     </div>
   );
@@ -138,6 +144,17 @@ function CancelButton({ id, rpc }: { id: string; rpc: Rpc }) {
   );
 }
 
+
+const SOLO: Position = { first: true, last: true, newDay: false };
+
+/** Corners: the tail (a small corner) sits on the author's side of the last bubble of a series; inside a series the author's side is only slightly rounded. */
+function bubbleShape(own: boolean, pos: Position) {
+  const tail = own ? "rounded-br-sm" : "rounded-bl-sm";
+  const soft = own ? "rounded-br-md" : "rounded-bl-md";
+  const softTop = own ? "rounded-tr-md" : "rounded-tl-md";
+  return `rounded-2xl ${pos.last ? tail : soft} ${pos.first ? "" : softTop}`;
+}
+
 export function MessageView({
   m,
   rpc,
@@ -148,6 +165,8 @@ export function MessageView({
   task,
   agents = [],
   linear,
+  meId,
+  pos = SOLO,
 }: {
   m: PageMessage;
   rpc: Rpc;
@@ -159,61 +178,81 @@ export function MessageView({
   /** My agents, for «Отдать моему агенту» on a channel message. */
   agents?: string[];
   linear: boolean;
+  /** My member id: my own messages sit on the right. */
+  meId?: string;
+  pos?: Position;
 }) {
   const agent = m.author_kind === "agent";
+  const own = m.author_kind === "member" && m.author_id === meId;
   const [issue, setIssue] = useState(false);
+  const bubble = own ? "bg-primary/20" : "bg-muted";
+  const hasActions = (onOpenThread && !compact) || linear;
   return (
-    <div className="group flex gap-3 rounded-md px-2 py-1.5 hover:bg-muted/40">
-      <Avatar name={m.author} kind={m.author_kind} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2">
-          <span className="text-sm font-semibold">{m.author}</span>
-          {agent ? <span className="rounded bg-primary/10 px-1 text-[10px] uppercase tracking-wide text-primary">агент</span> : null}
-          {m.author_kind === "app" ? <span className="rounded bg-violet-500/10 px-1 text-[10px] uppercase tracking-wide text-violet-700 dark:text-violet-300">интеграция</span> : null}
-          <span className="text-xs text-muted-foreground">{time(m.created_at)}</span>
-          {task ? <TaskChip task={task} /> : null}
-          <span className="ml-auto hidden items-baseline gap-3 group-hover:flex">
-            {onOpenThread && !compact && m.root_id === null ? <AssignButton rpc={rpc} messageId={m.id} agents={agents} /> : null}
-            {linear ? (
-              <button type="button" onClick={() => setIssue(true)} className="text-xs text-muted-foreground hover:text-foreground" title="Создать задачу Linear из этого сообщения (вашим ключом Linear)">
-                → Linear
-              </button>
+    <div className={`group flex items-end gap-2 px-2 ${pos.first ? "pt-2" : "pt-0.5"} ${own ? "justify-end" : ""}`}>
+      {own ? null : <div className="w-8 shrink-0">{pos.last ? <Avatar name={m.author} kind={m.author_kind} id={m.author_id} /> : null}</div>}
+      <div className={`flex min-w-0 max-w-[75%] flex-col gap-1 ${own ? "items-end" : "items-start"}`}>
+        <div className={`min-w-0 max-w-full px-3 py-1.5 ${bubble} ${bubbleShape(own, pos)}`}>
+          {!own && pos.first ? (
+            <div style={hueVar(`${m.author_kind}:${m.author_id}`)} className="mb-0.5 flex flex-wrap items-baseline gap-1.5">
+              <span className={`text-sm font-semibold ${nameColor}`}>{m.author}</span>
+              {agent ? <span className="rounded bg-primary/10 px-1 text-[10px] uppercase tracking-wide text-primary">агент</span> : null}
+              {m.author_kind === "app" ? <span className="rounded bg-foreground/10 px-1 text-[10px] uppercase tracking-wide text-muted-foreground">интеграция</span> : null}
+            </div>
+          ) : null}
+          {task ? (
+            <div className="mb-0.5">
+              <TaskChip task={task} />
+            </div>
+          ) : null}
+          {issue ? <IssueDialog rpc={rpc} messageId={m.id} onClose={() => setIssue(false)} /> : null}
+          {m.text ? <Markdown content={m.text} className="text-sm [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto" /> : null}
+          <div className="flex min-w-0 flex-col gap-1 empty:hidden">
+            <LinkCards refs={m.refs} cards={cards} />
+          </div>
+          {m.files.length ? (
+            <div className="mt-1 flex flex-wrap gap-2">
+              {m.files.map((f) => (
+                <FileChip key={f.id} f={f} rpc={rpc} />
+              ))}
+            </div>
+          ) : null}
+          {invocations.length ? (
+            <div className="mt-1 flex flex-col gap-0.5">
+              {invocations.map((i) => (
+                <div key={i.id} className={`flex items-baseline gap-2 text-xs ${i.status === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
+                  <span>
+                    <span className="font-medium">@{i.agent}</span> · {invocationText(i)}
+                  </span>
+                  {i.can_cancel ? <CancelButton id={i.id} rpc={rpc} /> : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {onOpenThread && m.reply_count > 0 ? (
+            <button type="button" onClick={() => onOpenThread(m.id)} className="mt-1 block text-xs font-medium text-primary hover:underline">
+              {m.reply_count} {plural(m.reply_count, "ответ", "ответа", "ответов")}
+              {m.last_reply_at ? <span className="font-normal text-muted-foreground"> · последний в {time(m.last_reply_at)}</span> : null}
+            </button>
+          ) : null}
+          <div className="mt-0.5 flex items-baseline justify-end gap-3 text-[11px] leading-none text-muted-foreground">
+            {hasActions ? (
+              <span className="hidden items-baseline gap-3 group-hover:flex">
+                {onOpenThread && !compact && m.root_id === null ? <AssignButton rpc={rpc} messageId={m.id} agents={agents} /> : null}
+                {linear ? (
+                  <button type="button" onClick={() => setIssue(true)} className="hover:text-foreground" title="Создать задачу Linear из этого сообщения (вашим ключом Linear)">
+                    → Linear
+                  </button>
+                ) : null}
+                {onOpenThread && !compact ? (
+                  <button type="button" onClick={() => onOpenThread(m.id)} className="hover:text-foreground">
+                    ответить в ветке
+                  </button>
+                ) : null}
+              </span>
             ) : null}
-            {onOpenThread && !compact ? (
-              <button type="button" onClick={() => onOpenThread(m.id)} className="text-xs text-muted-foreground hover:text-foreground">
-                ответить в ветке
-              </button>
-            ) : null}
-          </span>
+            <span>{time(m.created_at)}</span>
+          </div>
         </div>
-        {issue ? <IssueDialog rpc={rpc} messageId={m.id} onClose={() => setIssue(false)} /> : null}
-        {m.text ? <Markdown content={m.text} className="text-sm [overflow-wrap:anywhere]" /> : null}
-        <LinkCards refs={m.refs} cards={cards} />
-        {m.files.length ? (
-          <div className="mt-1 flex flex-wrap gap-2">
-            {m.files.map((f) => (
-              <FileChip key={f.id} f={f} rpc={rpc} />
-            ))}
-          </div>
-        ) : null}
-        {invocations.length ? (
-          <div className="mt-1 flex flex-col gap-0.5">
-            {invocations.map((i) => (
-              <div key={i.id} className={`flex items-baseline gap-2 text-xs ${i.status === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
-                <span>
-                  <span className="font-medium">@{i.agent}</span> · {invocationText(i)}
-                </span>
-                {i.can_cancel ? <CancelButton id={i.id} rpc={rpc} /> : null}
-              </div>
-            ))}
-          </div>
-        ) : null}
-        {onOpenThread && m.reply_count > 0 ? (
-          <button type="button" onClick={() => onOpenThread(m.id)} className="mt-1 text-xs font-medium text-primary hover:underline">
-            {m.reply_count} {plural(m.reply_count, "ответ", "ответа", "ответов")}
-            {m.last_reply_at ? <span className="font-normal text-muted-foreground"> · последний в {time(m.last_reply_at)}</span> : null}
-          </button>
-        ) : null}
       </div>
     </div>
   );
@@ -228,10 +267,12 @@ export function Feed({
   tasks = [],
   agents = [],
   linear,
+  meId,
 }: {
   tasks?: PageTask[];
   agents?: string[];
   linear: boolean;
+  meId?: string;
   messages: PageMessage[];
   invocations: PageInvocation[];
   cards: Record<string, PageCardData>;
@@ -243,24 +284,20 @@ export function Feed({
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
   }, [last]);
-  let prevDay = "";
+  const positions = seriesPositions(messages);
   return (
     <div className="flex flex-col py-2">
       {messages.length === 0 ? <div className="p-6 text-center text-sm text-muted-foreground">Пока пусто. Напишите первое сообщение.</div> : null}
-      {messages.map((m) => {
-        const d = day(m.created_at);
-        const sep = d !== prevDay;
-        prevDay = d;
+      {messages.map((m, i) => {
+        const pos = positions[i]!;
         return (
           <div key={m.id}>
-            {sep ? (
-              <div className="my-2 flex items-center gap-2 px-2 text-xs text-muted-foreground">
-                <div className="h-px flex-1 bg-border" />
-                {d}
-                <div className="h-px flex-1 bg-border" />
+            {pos.newDay ? (
+              <div className="sticky top-1 z-[1] my-2 flex justify-center">
+                <span className="rounded-full bg-muted px-3 py-0.5 text-xs text-muted-foreground">{dayLabel(m.created_at)}</span>
               </div>
             ) : null}
-            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} task={tasks.find((t) => t.root_id === m.id)} agents={agents} linear={linear} />
+            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} task={tasks.find((t) => t.root_id === m.id)} agents={agents} linear={linear} meId={meId} pos={pos} />
           </div>
         );
       })}
@@ -268,4 +305,3 @@ export function Feed({
     </div>
   );
 }
-

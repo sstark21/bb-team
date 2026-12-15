@@ -2,7 +2,7 @@
 import { useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent } from "react";
 import { guessMime } from "../lib/protocol";
-import { btnPrimary, errText, MAX_FILE, sizeText, type Mentionable, type PendingFile, type Rpc } from "./common";
+import { errText, MAX_FILE, sizeText, type Mentionable, type PendingFile, type Rpc } from "./common";
 
 export function Composer({ rpc, channel, rootId, mentionables, disabled, placeholder }: { rpc: Rpc; channel: string; rootId: number | null; mentionables: Mentionable[]; disabled: boolean; placeholder: string }) {
   const [text, setText] = useState("");
@@ -123,7 +123,7 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
   };
 
   return (
-    <div className="relative border-t border-border p-3">
+    <div className="relative border-t border-border px-3 py-2">
       {menu && options.length ? (
         <div className="absolute bottom-full left-3 z-10 mb-1 w-72 overflow-hidden rounded-md border border-border bg-popover shadow-md">
           {options.map((o, i) => (
@@ -152,7 +152,7 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
         </div>
       ) : null}
       <div
-        className="flex items-end gap-2 rounded-lg border border-border bg-background px-2 py-1.5 focus-within:ring-1 focus-within:ring-ring"
+        className="flex items-end gap-2 rounded-3xl border border-border bg-background px-3 py-1 focus-within:ring-1 focus-within:ring-ring"
         onDragOver={(e) => e.dataTransfer.types.includes("Files") && e.preventDefault()}
         onDrop={(e) => {
           if (!e.dataTransfer.files.length) return;
@@ -180,8 +180,21 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
           disabled={disabled}
           className="max-h-48 min-h-[1.75rem] flex-1 resize-none bg-transparent py-1 text-sm outline-none placeholder:text-muted-foreground"
         />
-        <button type="button" className={btnPrimary} onClick={() => void send()} disabled={disabled || busy || (!text.trim() && !files.length)}>
-          {sendLabel}
+        <button
+          type="button"
+          className={canRetry ? "mb-0.5 rounded-full bg-primary px-3 py-1 text-xs text-primary-foreground hover:opacity-90 disabled:opacity-50" : "mb-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-40"}
+          onClick={() => void send()}
+          disabled={disabled || busy || (!text.trim() && !files.length)}
+          aria-label={sendLabel}
+          title={sendLabel}
+        >
+          {canRetry || busy ? (
+            sendLabel
+          ) : (
+            <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 19V5M5 12l7-7 7 7" />
+            </svg>
+          )}
         </button>
       </div>
       {note ? <div className={`mt-1 text-xs ${note.bad ? "text-destructive" : "text-muted-foreground"}`}>{note.text}</div> : null}
