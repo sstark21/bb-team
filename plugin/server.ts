@@ -14,6 +14,7 @@
 // Config: ~/.bb/plugins/team/team.env with TEAM_URL and TEAM_TOKEN (0600,
 // filled through `bb secret request`, the same way as the hub plugin).
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +22,7 @@ import { defineRpcContract, experimental_PluginRpcRefusal as Refusal, type BbPlu
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
 import pkg from "./package.json";
-import { authorName, extraProjects, mentionsMember, runMode, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
+import { authorName, extraProjects, repoOfKey, mentionsMember, runMode, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
 import { teamCli } from "./lib/cli";
 import { guestCopies } from "./lib/guest";
 import { MIGRATIONS, reloadMirror, upsertInvocation as mirrorInvocation, upsertMessage as mirrorMessage, upsertTask as mirrorTask } from "./lib/mirror";
@@ -59,6 +60,7 @@ import { findRefs, MAX_REFS_PER_MESSAGE } from "./lib/refs";
 import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/runs";
 import { findTurn, type TurnEvent } from "./lib/turns";
 import { issueDraft, issueReply } from "./lib/issue";
+import { defaultPrTitle, ghPrCreate, githubRepo, prBody, prBranch } from "./lib/pr";
 import { linkData, pageCard, Unfurler, type GithubAuth, type PageCard } from "./lib/unfurl";
 import { UPDATE_ACTIONS, Updater, updateViewSchema } from "./lib/update";
 import { bbUpdatePorts } from "./lib/update-bb";
@@ -129,7 +131,7 @@ export const pageCardSchema = z.object({
 const cardsSchema = z.record(z.string(), pageCardSchema);
 export const pageInvocationSchema = invocationSchema
   .pick({ id: true, agent_id: true, owner_id: true, root_id: true, message_id: true, status: true, error: true, created_at: true, updated_at: true })
-  .extend({ guest: z.boolean(), agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean() });
+  .extend({ guest: z.boolean(), agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean(), can_pr: z.boolean() });
 export const pageTaskSchema = z.object({
   root_id: z.number(),
   status: taskSchema.shape.status,
@@ -203,6 +205,16 @@ export const rpcContract = defineRpcContract({
   removeAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
   reconnect: { input: z.object({}).strict(), output: message },
   cancel: { input: z.object({ invocationId: z.string() }).strict(), output: message },
+  /** The owner looks at the patch a guest call left in the copy. */
+  prPreview: {
+    input: z.object({ invocationId: z.string() }).strict(),
+    output: z.object({ agent: z.string(), repo: z.string(), base: z.string(), title: z.string(), stat: z.string(), patch: z.string(), truncated: z.boolean(), hash: z.string() }),
+  },
+  /** The owner confirms the patch they saw (by its hash): branch, commit, push, PR. */
+  prCreate: {
+    input: z.object({ invocationId: z.string(), hash: z.string().length(64), title: z.string().trim().min(1).max(200) }).strict(),
+    output: z.object({ url: z.string() }),
+  },
   /** A colleague asks the owner of a closed agent to open it. */
   requestAccess: { input: z.object({ handle: z.string(), messageId: z.number().int() }).strict(), output: message },
   /** The owner opens their agent for the team (from the access request in the channel). */
@@ -865,6 +877,11 @@ export default function teamPlugin(bb: BbPluginApi) {
     refs: refsOf(m, keys).map((r) => r.key),
     access: pageAccess(m),
   });
+  /** The guest copy of a finished call, if the call is this bb's and the copy is still there. */
+  const prCopyKey = (invocationId: string): string | null => {
+    const r = runs.run(invocationId);
+    return r && r.status === "done" && r.outcome === "done" && guests.ready(r.conv_key) ? r.conv_key : null;
+  };
   const pageInvocation = (i: Invocation): PageInvocation => ({
     id: i.id,
     agent_id: i.agent_id,
@@ -881,6 +898,8 @@ export default function teamPlugin(bb: BbPluginApi) {
     owner_online: online.includes(i.owner_id),
     // the owner may give up on a call of their own agent that is not finished
     can_cancel: i.owner_id === snap.me?.id && i.status !== "done" && i.status !== "failed",
+    // a finished guest call of this person's agent whose copy is still here: «Сделать PR»
+    can_pr: i.owner_id === snap.me?.id && i.status === "done" && runMode(i) === "guest" && prCopyKey(i.id) !== null,
   });
   const pageTask = (t: Task) => ({
     root_id: t.root_id,
@@ -965,6 +984,32 @@ export default function teamPlugin(bb: BbPluginApi) {
     upsertTask(r.task);
     changed();
     return r;
+  }
+
+  /** Everything «Сделать PR» needs for a finished guest call of this person's agent, or why it cannot be done. */
+  async function prTarget(invocationId: string) {
+    const row = db.prepare(`SELECT json FROM invocations WHERE id = ?`).get(invocationId) as { json: string } | undefined;
+    const inv = row ? invocationSchema.parse(JSON.parse(row.json)) : null;
+    if (!inv || inv.owner_id !== snap.me?.id) throw new Error("PR можно сделать только из вызова вашего агента");
+    if (runMode(inv) !== "guest") throw new Error("это не гостевой вызов: его правки уже в вашем проекте");
+    const key = prCopyKey(invocationId);
+    if (!key) throw new Error("вызов не завершён или рабочей копии уже нет");
+    const open = db.prepare(`SELECT 1 FROM runs WHERE conv_key = ? AND status IN ('waiting', 'starting', 'running', 'replying') LIMIT 1`).get(key);
+    if (open) throw new Error("в этой ветке ещё идёт вызов агента: дождитесь его конца, патч меняется");
+    const agent = agentById(inv.agent_id);
+    const cfg = agent ? localAgent(agent.handle) : null;
+    if (!agent || !cfg) throw new Error("агент не настроен в этом bb");
+    const project = await threads.projectHost(repoOfKey(key) ?? cfg.project_id);
+    if (!project.path) throw new Error("проект агента не на этой машине");
+    const run = async (...args: string[]) => (await promisify(execFile)("git", ["-c", "core.hooksPath=/dev/null", "-C", project.path!, ...args], { timeout: 20_000 })).stdout.trim();
+    const remote = await run("remote", "get-url", "origin").catch(() => "");
+    const repo = githubRepo(remote);
+    if (!repo) throw new Error("PR умеет делать только в GitHub: у проекта нет remote origin на github.com");
+    const name = await run("config", "user.name").catch(() => "");
+    const email = await run("config", "user.email").catch(() => "");
+    if (!name || !email) throw new Error("в git проекта не заданы user.name и user.email: без них коммит не от кого сделать");
+    const requester = inv.requested_by_kind === "agent" ? `@${agentById(inv.requested_by_id)?.handle ?? "агент"}` : (memberById(inv.requested_by_id)?.name ?? null);
+    return { key, agent: agent.handle, path: project.path, remote, repo, author: { name, email }, requester, channelId: inv.channel_id, channel: channelById(inv.channel_id)?.name ?? "general", rootId: inv.root_id };
   }
 
   bb.rpc.register(rpcContract, {
@@ -1173,6 +1218,30 @@ export default function teamPlugin(bb: BbPluginApi) {
         return { message: `@${handle} открыт для команды` };
       } catch (e) {
         throw asRefusal(e);
+      }
+    },
+    prPreview: async ({ invocationId }) => {
+      try {
+        const t = await prTarget(invocationId);
+        const p = await guests.diff(t.key);
+        if (p.empty) throw new Error("агент не оставил изменений в копии: PR делать не из чего");
+        return { agent: t.agent, repo: t.repo, base: p.base, title: defaultPrTitle(runs.run(invocationId)?.reply ?? "", t.agent), stat: p.stat, patch: p.shown, truncated: p.truncated, hash: p.hash };
+      } catch (e) {
+        throw refuse("invalid", scrubSecrets(errText(e)));
+      }
+    },
+    prCreate: async ({ invocationId, hash, title }) => {
+      try {
+        const t = await prTarget(invocationId);
+        const branch = prBranch(t.agent, title, invocationId);
+        const stat = (await guests.diff(t.key)).stat;
+        const { base } = await guests.publish(t.key, { hash, branch, message: `${title}\n\nПатч агента @${t.agent} (гостевой вызов ${invocationId}), подтверждён владельцем.`, remote: t.remote, author: t.author });
+        const url = await ghPrCreate({ repo: t.repo, head: branch, base, title, body: prBody({ agent: t.agent, owner: snap.me?.name ?? "?", requester: t.requester, channel: t.channel, rootId: t.rootId, stat }), cwd: t.path });
+        // the guest and the thread see where the patch went; best effort
+        void client?.post({ channel: t.channelId, root_id: t.rootId, text: `PR из патча @${t.agent}: ${url}` }).then((r) => upsertMessage(r.message)).catch(() => {});
+        return { url };
+      } catch (e) {
+        throw refuse("invalid", scrubSecrets(errText(e)));
       }
     },
     cancel: async ({ invocationId }) => {

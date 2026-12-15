@@ -214,6 +214,8 @@ function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string
       find: async () => "",
       attach: (_k, id, name) => `.team-attachments/${id}-${name}`,
       armed: () => guardArmed,
+      diff: async () => ({ stat: "", shown: "", truncated: false, hash: "", empty: true, base: "main" }),
+      publish: async () => ({ base: "main" }),
     },
     me: () => kot.member,
     seat: opts.seat ?? "seat_mac_1",

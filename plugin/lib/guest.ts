@@ -31,7 +31,33 @@ export type GuestCopies = {
   find(key: string, pattern?: string, path?: string): Promise<string>;
   /** The hooks ran since the last prepare(): the guard was really on. */
   armed(key: string): boolean;
+  /** What the guest changed in the copy, as a patch against the commit the copy started from. */
+  diff(key: string): Promise<GuestPatch>;
+  /**
+   * Commit the patch on a new branch and push it to `remote`, then put the copy back on the branch it
+   * started from. Refuses when the copy changed since the owner saw `hash`.
+   */
+  publish(key: string, o: PublishInput): Promise<{ base: string }>;
 };
+
+export type GuestPatch = {
+  /** `git diff --stat` of the whole patch. */
+  stat: string;
+  /** The patch for the owner to read, cut at MAX_SHOWN characters. */
+  shown: string;
+  truncated: boolean;
+  /** sha256 of the whole patch: the owner confirms exactly this. */
+  hash: string;
+  empty: boolean;
+  /** The branch the copy started from (the PR's base). */
+  base: string;
+};
+export type PublishInput = { hash: string; branch: string; message: string; remote: string; author: { name: string; email: string } };
+
+const MAX_SHOWN = 200_000;
+const MAX_PATCH = 5_000_000;
+/** The copy's own files that are not the guest's work. */
+const NOT_THE_WORK = [":(exclude).team-attachments", ":(exclude).claude"];
 
 /** The branch a guest starts from: the remote's default, else main or master, else what is checked out. */
 async function defaultBranch(source: string): Promise<string | null> {
@@ -103,7 +129,50 @@ export function guestCopies(root: string, guardSource: () => string): GuestCopie
   const marker = (key: string) => join(root, `${id(key)}.armed`);
   const settings = (key: string) => join(copy(key), ".claude", "settings.local.json");
 
+  async function patchOf(key: string): Promise<GuestPatch & { full: string }> {
+    const dir = copy(key);
+    if (!existsSync(join(dir, ".git"))) throw new Error("рабочей копии этого вызова нет");
+    // The copy is the guest's own clone: staging in it changes nothing of the owner's. skip-worktree
+    // paths (sanitize) are never staged, so what the plugin removed or neutralized is not in the patch.
+    await git(dir, "add", "-A", "--", ".", ...NOT_THE_WORK);
+    const base = await git(dir, "symbolic-ref", "--short", "HEAD").catch(() => "");
+    const out = await exec("git", [...GIT_SAFE, "-C", dir, "-c", "core.quotePath=false", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"], { timeout: 60_000, maxBuffer: MAX_PATCH + 1_000_000, env: gitEnv() }).then((r) => r.stdout, (e) => {
+      if ((e as { code?: string }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new Error("патч больше 5 МБ: слишком большой для PR одним кликом");
+      throw e;
+    });
+    const stat = out ? await git(dir, "diff", "--cached", "--stat", "--no-ext-diff", "HEAD") : "";
+    return { full: out, stat, shown: out.slice(0, MAX_SHOWN), truncated: out.length > MAX_SHOWN, hash: createHash("sha256").update(out).digest("hex"), empty: !out.trim(), base };
+  }
+
   return {
+    async diff(key) {
+      const { full: _full, ...p } = await patchOf(key);
+      return p;
+    },
+    async publish(key, o) {
+      const dir = copy(key);
+      const p = await patchOf(key);
+      if (p.empty) throw new Error("в копии нет изменений");
+      if (p.hash !== o.hash) throw new Error("патч изменился после того, как вы его просмотрели: откройте diff заново");
+      if (!p.base) throw new Error("копия не на ветке: нечего брать за основу PR");
+      if (!/^[A-Za-z0-9._\/-]+$/.test(o.branch) || o.branch.startsWith("-")) throw new Error("недопустимое имя ветки");
+      await git(dir, "checkout", "-q", "-b", o.branch);
+      try {
+        await git(dir, "-c", `user.name=${o.author.name}`, "-c", `user.email=${o.author.email}`, "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", o.message);
+        // a plain push, never forced: an existing branch of that name is refused by the remote
+        await git(dir, "push", "--", o.remote, `refs/heads/${o.branch}:refs/heads/${o.branch}`);
+      } catch (e) {
+        // the guest's work stays in the copy as it was: undo the commit, go back, drop the branch
+        await git(dir, "reset", "-q", "--soft", p.base).catch(() => {});
+        await git(dir, "checkout", "-q", p.base).catch(() => {});
+        await git(dir, "branch", "-q", "-D", o.branch).catch(() => {});
+        throw e;
+      }
+      // pushed: the copy goes back to the branch it started from, clean
+      await git(dir, "checkout", "-q", p.base);
+      await git(dir, "reset", "-q", "--hard", "HEAD");
+      return { base: p.base };
+    },
     async prepare(key, source) {
       mkdirSync(root, { recursive: true, mode: 0o700 });
       const guard = join(root, "guard.cjs");
