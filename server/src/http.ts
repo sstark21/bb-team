@@ -4,7 +4,8 @@
 // /api/ws authenticates with its first message {type:"auth", token, since}
 // so the token never lands in a URL or proxy log.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
@@ -152,8 +153,18 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     if (existsSync(built)) return (archive = built);
     if (!existsSync(join(root, "plugin", "server.ts"))) return (archive = null);
     const out = join(opts.dataDir, "team-plugin.tar.gz");
-    const r = Bun.spawnSync(["tar", "-czf", out, "--exclude=node_modules", "--exclude=dist", "--exclude=.bb-plugin", "--exclude=.env", "--exclude=*.env", "-C", root, "plugin"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-    return (archive = r.exitCode === 0 ? out : null);
+    // Stage a copy and install the production dependencies into it: bb does not install them for a path install.
+    const stage = mkdtempSync(join(tmpdir(), "team-plugin-"));
+    try {
+      const sh = (cmd: string[], cwd?: string) => Bun.spawnSync(cmd, { cwd, env: { ...process.env, COPYFILE_DISABLE: "1" } }).exitCode === 0;
+      if (!sh(["tar", "-cf", join(stage, "src.tar"), "--exclude=node_modules", "--exclude=dist", "--exclude=.bb-plugin", "--exclude=.env", "--exclude=*.env", "-C", root, "plugin"])) return (archive = null);
+      if (!sh(["tar", "-xf", join(stage, "src.tar"), "-C", stage])) return (archive = null);
+      if (!sh([process.execPath, "install", "--production", "--frozen-lockfile", "--backend=copyfile"], join(stage, "plugin"))) return (archive = null);
+      if (!sh(["tar", "-czf", out, "-C", stage, "plugin"])) return (archive = null);
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+    }
+    return (archive = out);
   };
 
   const state = (me: Member) => ({
