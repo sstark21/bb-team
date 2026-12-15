@@ -1,6 +1,6 @@
 // Shared helpers of the «Команда» page.
 import type { useRpc } from "@get-bb/plugin-sdk/app";
-import { MAX_FILE_BYTES } from "../lib/protocol";
+import { GUEST_STATUS_NOTE, MAX_FILE_BYTES } from "../lib/protocol";
 import type { PageInvocation, PageMessage, rpcContract } from "../server";
 
 export type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
@@ -23,6 +23,12 @@ export const btn = "rounded-md border border-border px-2 py-1 text-xs hover:bg-m
 export const btnPrimary = "rounded-md bg-foreground px-3 py-1 text-xs text-background hover:opacity-90 disabled:opacity-50";
 
 export function invocationText(i: PageInvocation): string {
+  const t = baseText(i);
+  // a colleague's call runs as a guest: say upfront what comes out of it
+  return i.guest && i.status !== "done" && i.status !== "failed" ? `${t} · ${GUEST_STATUS_NOTE}` : t;
+}
+
+function baseText(i: PageInvocation): string {
   switch (i.status) {
     case "queued":
       return i.owner_online ? "передаю в bb хозяина…" : `в очереди: получит, когда bb @${i.owner} будет онлайн`;

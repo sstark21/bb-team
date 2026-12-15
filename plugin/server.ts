@@ -21,7 +21,7 @@ import { defineRpcContract, experimental_PluginRpcRefusal as Refusal, type BbPlu
 import { z } from "zod";
 import { fileURLToPath } from "node:url";
 import pkg from "./package.json";
-import { authorName, extraProjects, mentionsMember, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
+import { authorName, extraProjects, mentionsMember, runMode, scrubSecrets, teamRules, type LocalAgentConfig, type RunMode } from "./lib/agent";
 import { teamCli } from "./lib/cli";
 import { guestCopies } from "./lib/guest";
 import { MIGRATIONS, reloadMirror, upsertInvocation as mirrorInvocation, upsertMessage as mirrorMessage, upsertTask as mirrorTask } from "./lib/mirror";
@@ -125,7 +125,7 @@ export const pageCardSchema = z.object({
 const cardsSchema = z.record(z.string(), pageCardSchema);
 export const pageInvocationSchema = invocationSchema
   .pick({ id: true, agent_id: true, owner_id: true, root_id: true, message_id: true, status: true, error: true, created_at: true, updated_at: true })
-  .extend({ agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean() });
+  .extend({ guest: z.boolean(), agent: z.string(), owner: z.string(), owner_online: z.boolean(), can_cancel: z.boolean() });
 export const pageTaskSchema = z.object({
   root_id: z.number(),
   status: taskSchema.shape.status,
@@ -831,6 +831,7 @@ export default function teamPlugin(bb: BbPluginApi) {
     error: i.error,
     created_at: i.created_at,
     updated_at: i.updated_at,
+    guest: runMode(i) === "guest",
     agent: agentById(i.agent_id)?.handle ?? "?",
     owner: memberById(i.owner_id)?.name ?? "?",
     owner_online: online.includes(i.owner_id),

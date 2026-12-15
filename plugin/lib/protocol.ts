@@ -168,6 +168,13 @@ export type AccessRequestResult = z.infer<typeof accessRequestResultSchema>;
 export type PostResult = z.infer<typeof postResultSchema>;
 export type PostInput = { channel: string; text: string; root_id?: number | null; file_ids?: string[]; as_agent?: string | null; invocation_id?: string | null; final?: boolean };
 
+/**
+ * What a colleague gets from a guest call: said before (status line), in the agent's rules and
+ * under every answer. A guest cannot run commands, commit, push or open a PR.
+ */
+export const GUEST_RESULT_NOTE = "Вызов коллеги: результат — патч (незакоммиченные правки в копии репозитория хозяина), а не коммит, PR или прогон тестов. Применить патч, запустить тесты и открыть PR может только хозяин.";
+export const GUEST_STATUS_NOTE = "результат будет патчем, без коммита, PR и тестов";
+
 // ------------------------------------------------------------------ file types
 
 const EXT_MIME: Record<string, string> = {

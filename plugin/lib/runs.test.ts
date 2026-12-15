@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
 import type { LocalAgentConfig } from "./agent";
+import { GUEST_RESULT_NOTE } from "./protocol";
 import { RoomClient, type Invocation, type Member, type RoomPort } from "./client";
 import { Runs, STALL_MS, type Db, type RetryDecision, type RunsDeps, type ThreadsPort, type TurnState } from "./runs";
 import { findTurn, type TurnEvent } from "./turns";
@@ -226,7 +227,9 @@ function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string
   });
 }
 const call = async (text: string, root?: number) => (await vasyaClient.post({ channel: "general", text, root_id: root ?? null })).invocations[0]!;
-const finals = (root: number) => room.thread(root).filter((m) => m.author_kind === "agent" && m.final === 1);
+const rawFinals = (root: number) => room.thread(root).filter((m) => m.author_kind === "agent" && m.final === 1);
+/** Final answers without the footer a guest call carries (it has its own test). */
+const finals = (root: number) => rawFinals(root).map((m) => ({ ...m, text: m.text.replace(`\n\n_${GUEST_RESULT_NOTE}_`, "") }));
 const status = (id: string) => room.invocation(id)!.status;
 const until = async (cond: () => boolean, ms = 3000) => {
   const t0 = Date.now();
@@ -543,6 +546,21 @@ describe("delivery", () => {
     await answer(runs, runs.run(inv.id)!.thread_id!, "готово");
     await kotClient.setStatus(inv.id, "running");
     expect(status(inv.id)).toBe("done");
+  });
+});
+
+describe("guest result is a patch", () => {
+  test("a colleague's answer ends with the note that the result is a patch; the owner's own answer does not", async () => {
+    const runs = makeRuns();
+    const guest = await call("@kot-dev поправь и открой PR");
+    await runs.take(guest);
+    await answer(runs, runs.run(guest.id)!.thread_id!, "поправил файл");
+    expect(rawFinals(guest.root_id)[0]!.text).toBe(`поправил файл\n\n_${GUEST_RESULT_NOTE}_`);
+    expect(GUEST_RESULT_NOTE).toContain("не коммит, PR или прогон тестов");
+    const own = (await kotClient.post({ channel: "general", text: "@kot-dev сам" })).invocations[0]!;
+    await runs.take(own);
+    await answer(runs, runs.run(own.id)!.thread_id!, "сделано");
+    expect(rawFinals(own.root_id)[0]!.text).toBe("сделано");
   });
 });
 
