@@ -1,5 +1,6 @@
 // «Мои агенты»: register own agents (handle → bb project and preset), channels, policy.
 import { useEffect, useState } from "react";
+import { DEFAULT_AGENT_POLICY } from "../lib/protocol";
 import type { TeamState } from "../server";
 import { btn, btnPrimary, errText, type Rpc } from "./common";
 
@@ -11,7 +12,7 @@ export function AgentsPanel({ data, rpc, onClose }: { data: TeamState; rpc: Rpc;
   }, [rpc]);
   const mine = data.agents.filter((a) => a.mine);
   const others = data.agents.filter((a) => !a.mine);
-  const blank = { handle: "", title: "", projectId: "", extraProjectIds: [] as string[], preset: "", policy: "owner" as "all" | "owner", channels: ["general"] };
+  const blank = { handle: "", title: "", projectId: "", extraProjectIds: [] as string[], preset: "", policy: DEFAULT_AGENT_POLICY, channels: ["general"] };
   const [form, setForm] = useState(blank);
   const editing = mine.some((a) => a.handle === form.handle);
   const edit = (a: TeamState["agents"][number]) =>
@@ -127,7 +128,7 @@ export function AgentsPanel({ data, rpc, onClose }: { data: TeamState; rpc: Rpc;
                 <input type="checkbox" className="mt-1" checked={form.policy === "all"} onChange={(e) => setForm({ ...form, policy: e.target.checked ? "all" : "owner" })} />
                 <span>
                   Открыть для команды: вызывать могут все в канале
-                  <span className="block text-xs text-muted-foreground">Без галки агент отвечает только вам. Вызов коллеги идёт в отдельном клоне репозитория: без команд и веба, читать и править можно только файлы клона. Гость видит ваши глобальные инструкции (CLAUDE.md, AGENTS.md).</span>
+                  <span className="block text-xs text-muted-foreground">Без галки агент отвечает только вам, а коллега, который его позвал, увидит кнопку «Попросить доступ» (вам придёт сообщение в канал). Вызов коллеги идёт в отдельном клоне репозитория: без команд и веба, читать и править можно только файлы клона. Гость видит ваши глобальные инструкции (CLAUDE.md, AGENTS.md).</span>
                 </span>
               </label>
             </div>

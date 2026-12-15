@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { startServer, type RoomServer } from "../../server/src/http";
 import { Room } from "../../server/src/room";
 import type { LocalAgentConfig } from "./agent";
+import { GUEST_RESULT_NOTE } from "./protocol";
 import { RoomClient, type Invocation, type Member, type RoomPort } from "./client";
 import { Runs, STALL_MS, type Db, type RetryDecision, type RunsDeps, type ThreadsPort, type TurnState } from "./runs";
 import { findTurn, type TurnEvent } from "./turns";
@@ -226,7 +227,9 @@ function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string
   });
 }
 const call = async (text: string, root?: number) => (await vasyaClient.post({ channel: "general", text, root_id: root ?? null })).invocations[0]!;
-const finals = (root: number) => room.thread(root).filter((m) => m.author_kind === "agent" && m.final === 1);
+const rawFinals = (root: number) => room.thread(root).filter((m) => m.author_kind === "agent" && m.final === 1);
+/** Final answers without the footer a guest call carries (it has its own test). */
+const finals = (root: number) => rawFinals(root).map((m) => ({ ...m, text: m.text.replace(`\n\n_${GUEST_RESULT_NOTE}_`, "") }));
 const status = (id: string) => room.invocation(id)!.status;
 const until = async (cond: () => boolean, ms = 3000) => {
   const t0 = Date.now();
@@ -546,7 +549,36 @@ describe("delivery", () => {
   });
 });
 
+describe("guest result is a patch", () => {
+  test("a colleague's answer ends with the note that the result is a patch; the owner's own answer does not", async () => {
+    const runs = makeRuns();
+    const guest = await call("@kot-dev поправь и открой PR");
+    await runs.take(guest);
+    await answer(runs, runs.run(guest.id)!.thread_id!, "поправил файл");
+    expect(rawFinals(guest.root_id)[0]!.text).toBe(`поправил файл\n\n_${GUEST_RESULT_NOTE}_`);
+    expect(GUEST_RESULT_NOTE).toContain("не коммит, PR или прогон тестов");
+    const own = (await kotClient.post({ channel: "general", text: "@kot-dev сам" })).invocations[0]!;
+    await runs.take(own);
+    await answer(runs, runs.run(own.id)!.thread_id!, "сделано");
+    expect(rawFinals(own.root_id)[0]!.text).toBe("сделано");
+  });
+});
+
 describe("intake", () => {
+  test("the owner's bb was closed: the colleague's call waits queued, then the started bb takes it, runs it and answers", async () => {
+    const inv = await call("@kot-dev сделай, пока тебя нет"); // no Runs exist: the owner's bb is down
+    expect(status(inv.id)).toBe("queued");
+    expect(room.thread(inv.root_id)).toHaveLength(1);
+    // the bb starts: no live event is needed, the room's pending list is enough
+    const runs = makeRuns();
+    for (const p of (await kotClient.pending()).invocations as Invocation[]) await runs.take(p);
+    expect(runs.run(inv.id)!.status).toBe("running");
+    expect(status(inv.id)).toBe("running");
+    await answer(runs, runs.run(inv.id)!.thread_id!, "готово");
+    expect(finals(inv.root_id).map((m) => m.text)).toEqual(["готово"]);
+    expect(status(inv.id)).toBe("done");
+  });
+
   test("a network error while claiming leaves the call queued; it runs on the next try", async () => {
     let fail = 1;
     const runs = makeRuns({ roomPort: port({ claim: (id, seat) => (fail-- > 0 ? Promise.reject(new TypeError("fetch failed")) : kotClient.claim(id, seat)) }) });

@@ -5,6 +5,7 @@ import pkg from "../package.json";
 import { z } from "zod";
 import { realMentions } from "./agent";
 import {
+  accessRequestResultSchema,
   agentSchema,
   channelSchema,
   fileMetaSchema,
@@ -135,6 +136,10 @@ export class RoomClient {
   }
   updateAgent(handle: string, patch: { title?: string; policy?: "all" | "owner" }) {
     return this.call(z.object({ agent: agentSchema }), "PATCH", `/api/agents/${encodeURIComponent(handle)}`, patch);
+  }
+  /** Ask the owner of a closed agent to open it (a message in the channel that names the owner). */
+  requestAccess(handle: string, channel: string, rootId: number | null) {
+    return this.call(accessRequestResultSchema, "POST", `/api/agents/${encodeURIComponent(handle)}/access-request`, { channel, root_id: rootId });
   }
   removeAgent(handle: string) {
     return this.call(z.object({ agent: agentSchema }), "DELETE", `/api/agents/${encodeURIComponent(handle)}`);

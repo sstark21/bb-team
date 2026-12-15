@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backupDue, runBackup } from "../src/backup";
+import { DEFAULT_AGENT_POLICY } from "../../plugin/lib/protocol";
 import { GUEST_CALLS_PER_HOUR, MAX_CHAIN_DEPTH, OWNER_CALLS_PER_HOUR, parseMentions, Room, RoomError } from "../src/room";
 
 let dir: string;
@@ -102,8 +103,8 @@ describe("invocations", () => {
   test("claim is single-winner and idempotent", () => {
     const { kot, vasya } = setup();
     const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations[0]!;
-    expect(room.claimInvocation(kot.member, inv.id, null, "0.6.0").claimed).toBe(true);
-    expect(room.claimInvocation(kot.member, inv.id, null, "0.6.0").claimed).toBe(false);
+    expect(room.claimInvocation(kot.member, inv.id, null, "0.7.0").claimed).toBe(true);
+    expect(room.claimInvocation(kot.member, inv.id, null, "0.7.0").claimed).toBe(false);
     expect(room.pendingFor(kot.member)).toHaveLength(0);
   });
 
@@ -148,13 +149,112 @@ describe("invocations", () => {
     expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev loop" }).skipped[0]!.reason).toContain("лимит 60");
   });
 
-  test("a new agent answers only its owner until the owner opens it", () => {
+  test("an agent the owner closed answers only the owner until they open it", () => {
     const kot = room.addMember("kot");
     const vasya = room.addMember("vasya");
-    expect(room.addAgent(kot.member, "kot-dev").policy).toBe("owner");
+    room.addAgent(kot.member, "kot-dev");
+    expect(room.updateAgent(kot.member, "kot-dev", { policy: "owner" }).policy).toBe("owner"); // the owner closes it
     room.setChannelAgent(kot.member, "general", "kot-dev", true);
-    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).skipped[0]!.reason).toContain("только хозяину");
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).skipped[0]!.reason).toContain("закрыт хозяином");
     expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(1);
+  });
+
+  test("a closed agent: the colleague gets a notice where they wrote, once, and a way to ask", () => {
+    const kot = room.addMember("kot");
+    const vasya = room.addMember("vasya");
+    room.addAgent(kot.member, "kot-dev");
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    room.setChannelAgent(kot.member, "general", "kot-dev", true);
+    const first = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" });
+    expect(first.skipped[0]).toMatchObject({ handle: "kot-dev", code: "closed" });
+    const notices = () => room.messages("general", { withReplies: true }).filter((m) => m.author_kind === "app" && m.author_id === "team");
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.meta?.access).toEqual({ agent: "kot-dev", state: "closed", requester_id: vasya.member.id });
+    expect(notices()[0]!.mentions).toEqual([]);
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev again" });
+    expect(notices()).toHaveLength(1); // not a notice per attempt
+    // one notice per person and agent per hour, in a thread too; after an hour a new one
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev in thread", root_id: first.message.id });
+    expect(notices()).toHaveLength(1);
+    const now = Date.now();
+    room.now = () => now + 2 * 3600_000;
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev later", root_id: first.message.id });
+    expect(notices().map((m) => m.root_id)).toEqual([null, first.message.id]);
+    // the owner's own call leaves no notice
+    room.postMessage(kot.member, { channel: "general", text: "@kot-dev mine" });
+    expect(notices()).toHaveLength(2);
+  });
+
+  test("asking for access: a channel message that names the owner, once per hour; no invocation is created", () => {
+    const kot = room.addMember("kot");
+    const vasya = room.addMember("vasya");
+    room.addAgent(kot.member, "kot-dev");
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    room.setChannelAgent(kot.member, "general", "kot-dev", true);
+    const r = room.requestAgentAccess(vasya.member, "kot-dev", "general");
+    expect(r.message).toMatchObject({ author_kind: "app", author_id: "team", root_id: null, mentions: ["kot"] });
+    expect(r.message!.text).toContain("@kot");
+    expect(r.message!.meta?.access).toEqual({ agent: "kot-dev", state: "request", requester_id: vasya.member.id });
+    expect(room.pendingFor(kot.member)).toHaveLength(0);
+    expect(room.requestAgentAccess(vasya.member, "kot-dev", "general")).toMatchObject({ message: null, duplicate: true });
+    room.now = () => Date.now() + 2 * 3600_000;
+    expect(room.requestAgentAccess(vasya.member, "kot-dev", "general").message).not.toBeNull();
+    expect(() => room.requestAgentAccess(kot.member, "kot-dev", "general")).toThrow("ваш агент");
+    expect(() => room.requestAgentAccess(vasya.member, "nobody", "general")).toThrow(RoomError);
+    // the owner opens it: the colleague's call now goes through, an ask for an open agent is a no-op
+    room.updateAgent(kot.member, "kot-dev", { policy: "all" });
+    expect(room.requestAgentAccess(vasya.member, "kot-dev", "general")).toMatchObject({ message: null, already_open: true });
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(1);
+  });
+
+  test("asking for access: only for an agent that is in that channel; the ask lands in the given thread", () => {
+    const kot = room.addMember("kot");
+    const vasya = room.addMember("vasya");
+    room.addAgent(kot.member, "kot-dev");
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    const design = room.addChannel("design");
+    expect(() => room.requestAgentAccess(vasya.member, "kot-dev", "design")).toThrow("нет в #design");
+    room.setChannelAgent(kot.member, "design", "kot-dev", true);
+    const root = room.postMessage(vasya.member, { channel: "design", text: "макет" }).message;
+    const r = room.requestAgentAccess(vasya.member, "kot-dev", "design", root.id);
+    expect(r.message).toMatchObject({ channel_id: design.id, root_id: root.id });
+    expect(() => room.requestAgentAccess(vasya.member, "kot-dev", "general")).toThrow(); // not in #general (and one ask per hour)
+  });
+
+  test("a closed notice comes once per person and agent, not per thread; removing an agent closes its waiting calls", () => {
+    const { kot, vasya } = setup();
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    const a = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev раз" });
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev два", root_id: a.message.id });
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev три" });
+    expect(room.messages("general", { withReplies: true }).filter((m) => m.author_id === "team")).toHaveLength(1);
+    const mine = room.postMessage(kot.member, { channel: "general", text: "@kot-dev свой" }).invocations[0]!;
+    room.removeAgent(kot.member, "kot-dev");
+    expect(room.invocation(mine.id)).toMatchObject({ status: "failed" });
+    expect(room.pendingFor(kot.member)).toHaveLength(0);
+  });
+
+  test("the default policy of a new agent is the one constant", () => {
+    const kot = room.addMember("kot");
+    expect(room.addAgent(kot.member, "kot-new").policy).toBe(DEFAULT_AGENT_POLICY);
+  });
+
+  test("an open agent whose owner is offline: the call waits queued, is taken when the owner's bb comes back, then runs and answers", () => {
+    const { kot, vasya } = setup();
+    const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev сделай" }).invocations[0]!;
+    // nobody claims while the owner's bb is closed: it just stays queued, even a day later
+    room.now = () => Date.now() + 24 * 3600_000;
+    expect(room.invocation(inv.id)!.status).toBe("queued");
+    expect(room.pendingFor(kot.member).map((i) => i.id)).toEqual([inv.id]);
+    // the bb comes up and takes what it missed
+    expect(room.claimInvocation(kot.member, inv.id, "seat-1", "0.7.0").claimed).toBe(true);
+    expect(room.invocation(inv.id)!.status).toBe("delivered");
+    room.setInvocationStatus(kot.member, inv.id, "running");
+    expect(room.invocation(inv.id)!.status).toBe("running");
+    const ans = room.postMessage(kot.member, { channel: "general", text: "готово", as_agent: "kot-dev", invocation_id: inv.id, final: true });
+    room.setInvocationStatus(kot.member, inv.id, "done");
+    expect(room.invocation(inv.id)!.status).toBe("done");
+    expect(ans.message.root_id).toBe(inv.root_id);
   });
 
   test("a revoked owner's agent is not invoked", () => {

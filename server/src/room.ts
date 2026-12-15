@@ -10,8 +10,10 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   MAX_CHAIN_DEPTH,
   MAX_TEXT,
+  DEFAULT_AGENT_POLICY,
   guessMime,
   RESERVED_NAMES,
+  type AccessRequestResult,
   type Agent,
   type Author,
   type Channel,
@@ -37,8 +39,8 @@ export type RoomEvent = RawRoomEvent;
 export const SERVER_VERSION = "0.6.0";
 /** 0.6: guest calls run behind the guard of 0.6; older plugins run them in a worktree without it. */
 export const MIN_PLUGIN_VERSION = "0.6.0";
-/** Older plugins run calls not from the owner without the guard (lib/guest.ts). */
-export const MIN_GUEST_PLUGIN_VERSION = "0.6.0";
+/** Older plugins run calls not from the owner without the guard (lib/guest.ts), and 0.7.0 adds the «patch, not PR» rules and note. Keep equal to the plugin version of the release (PR #12 ships 0.7.0 too). */
+export const MIN_GUEST_PLUGIN_VERSION = "0.7.0";
 /** Invocations of one agent per hour by people other than its owner. */
 export const GUEST_CALLS_PER_HOUR = 20;
 /** Invocations of one agent per hour by its owner: stops loops even if a guard is bypassed. */
@@ -86,6 +88,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS linear_routes (kind TEXT NOT NULL, key TEXT NOT NULL, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (kind, key))`,
   `CREATE TABLE IF NOT EXISTS shared_sources (kind TEXT NOT NULL, key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (kind, key))`,
   `CREATE TABLE IF NOT EXISTS webhook_deliveries (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS access_requests (agent_id TEXT NOT NULL, requester_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (agent_id, requester_id))`,
   `CREATE TABLE IF NOT EXISTS tasks (root_id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, status TEXT NOT NULL, assignee_id TEXT NOT NULL, agent_id TEXT, updated_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 ];
 // Columns added after the first release; each runs once.
@@ -103,7 +106,7 @@ const AFTER_COLUMNS = [
 
 type MessageRow = Omit<Message, "mentions" | "files" | "meta"> & { mentions: string; files: string; meta: string | null };
 /** Integrations that post into channels. */
-export const APPS = ["linear"] as const;
+export const APPS = ["linear", "team"] as const;
 export type App = (typeof APPS)[number];
 export const LINEAR_KEY_RE = /^[A-Z][A-Z0-9]{0,9}$/;
 export const GITHUB_SOURCE_RE = /^[a-z0-9][a-z0-9-]{0,38}\/(\*|[a-z0-9._-]{1,100})$/;
@@ -265,7 +268,7 @@ export class Room {
       this.db.query(`UPDATE agents SET removed_at = NULL, title = ? WHERE id = ?`).run(title.slice(0, 200), old.id);
     } else {
       if (this.handleTaken(handle)) throw new RoomError(409, `handle ${handle} is taken`);
-      this.db.query(`INSERT INTO agents (id, handle, owner_id, title, policy, created_at) VALUES (?, ?, ?, ?, 'owner', ?)`).run(id("a"), handle, owner.id, title.slice(0, 200), this.now());
+      this.db.query(`INSERT INTO agents (id, handle, owner_id, title, policy, created_at) VALUES (?, ?, ?, ?, ?, ?)`).run(id("a"), handle, owner.id, title.slice(0, 200), DEFAULT_AGENT_POLICY, this.now());
     }
     const agent = this.agentByHandle(handle)!;
     this.emit("agent.updated", { agent });
@@ -293,6 +296,9 @@ export class Room {
     const a = this.ownAgent(owner, handle);
     this.db.query(`UPDATE agents SET removed_at = ? WHERE id = ?`).run(this.now(), a.id);
     this.db.query(`DELETE FROM channel_agents WHERE agent_id = ?`).run(a.id);
+    // a removed agent never runs: its waiting calls (any caller) are closed, like when an agent is closed to the team
+    const queued = this.db.query(`SELECT id FROM invocations WHERE agent_id = ? AND status = 'queued'`).all(a.id) as { id: string }[];
+    for (const q of queued) this.closeInvocation(q.id, "агент удалён хозяином");
     const agent = this.agentByHandle(a.handle)!;
     this.emit("agent.updated", { agent });
     for (const c of this.channels()) this.emit("channel.updated", { channel: c });
@@ -446,7 +452,9 @@ export class Room {
       if (!agent) continue; // a person or an unknown word
       const why = this.refuseInvocation(agent, ch, author, caller, parentDepth);
       if (why) {
-        skipped.push({ handle, reason: why });
+        const closed = why.code === "closed";
+        skipped.push({ handle, reason: why.reason, ...(closed ? { code: "closed" as const } : {}) });
+        if (closed && author.kind === "member") this.noteClosedAgent(agent, ch, caller, rootId);
         continue;
       }
       invocations.push(this.createInvocation(agent, ch, message, author, parentDepth + 1, opts.assigned));
@@ -454,31 +462,81 @@ export class Room {
     return { message, invocations, skipped };
   }
 
-  private refuseInvocation(agent: Agent, ch: Channel, author: Author, caller: Member, parentDepth: number): string | null {
-    if (agent.removed_at) return "агент удалён";
-    if (author.kind === "agent" && author.id === agent.id) return "агент не вызывает сам себя";
-    if (!ch.agent_ids.includes(agent.id)) return `агента нет в #${ch.name}: добавить его может только хозяин`;
-    if (!this.isActive(agent.owner_id)) return "хозяин агента отключён";
+  private refuseInvocation(agent: Agent, ch: Channel, author: Author, caller: Member, parentDepth: number): { reason: string; code?: "closed" } | null {
+    if (agent.removed_at) return { reason: "агент удалён" };
+    if (author.kind === "agent" && author.id === agent.id) return { reason: "агент не вызывает сам себя" };
+    if (!ch.agent_ids.includes(agent.id)) return { reason: `агента нет в #${ch.name}: добавить его может только хозяин` };
+    if (!this.isActive(agent.owner_id)) return { reason: "хозяин агента отключён" };
     const byOwner = author.kind === "member" && caller.id === agent.owner_id;
-    if (agent.policy === "owner" && !byOwner) return "агент отвечает только хозяину";
-    if (!byOwner && !this.guestCalls) return "вызовы чужих агентов выключены администратором: позовите хозяина агента";
-    if (parentDepth + 1 > MAX_CHAIN_DEPTH) return `цепочка агентов длиннее ${MAX_CHAIN_DEPTH}`;
+    if (agent.policy === "owner" && !byOwner) return { reason: "агент закрыт хозяином для команды", code: "closed" };
+    if (!byOwner && !this.guestCalls) return { reason: "вызовы чужих агентов выключены администратором: позовите хозяина агента" };
+    if (parentDepth + 1 > MAX_CHAIN_DEPTH) return { reason: `цепочка агентов длиннее ${MAX_CHAIN_DEPTH}` };
     if (byOwner) {
       const n = (
         this.db
           .query(`SELECT COUNT(*) n FROM invocations WHERE agent_id = ? AND created_at > ? AND requested_by_kind = 'member' AND requested_by_id = owner_id`)
           .get(agent.id, this.now() - 3600_000) as { n: number }
       ).n;
-      if (n >= OWNER_CALLS_PER_HOUR) return `лимит ${OWNER_CALLS_PER_HOUR} вызовов в час`;
+      if (n >= OWNER_CALLS_PER_HOUR) return { reason: `лимит ${OWNER_CALLS_PER_HOUR} вызовов в час` };
     } else {
       const n = (
         this.db
           .query(`SELECT COUNT(*) n FROM invocations WHERE agent_id = ? AND created_at > ? AND NOT (requested_by_kind = 'member' AND requested_by_id = owner_id)`)
           .get(agent.id, this.now() - 3600_000) as { n: number }
       ).n;
-      if (n >= GUEST_CALLS_PER_HOUR) return `лимит ${GUEST_CALLS_PER_HOUR} вызовов в час не от хозяина`;
+      if (n >= GUEST_CALLS_PER_HOUR) return { reason: `лимит ${GUEST_CALLS_PER_HOUR} вызовов в час не от хозяина` };
     }
     return null;
+  }
+
+  /**
+   * A colleague called an agent that answers only its owner: leave a notice where they wrote
+   * (top level or the thread) with the way out. One per person and agent per hour, wherever they wrote.
+   */
+  private noteClosedAgent(agent: Agent, ch: Channel, caller: Member, rootId: number | null) {
+    const seen = this.db
+      .query(
+        `SELECT 1 FROM messages WHERE author_kind = 'app' AND author_id = 'team' AND created_at > ?
+         AND json_extract(meta, '$.access.state') = 'closed' AND json_extract(meta, '$.access.agent') = ? AND json_extract(meta, '$.access.requester_id') = ?`,
+      )
+      .get(this.now() - 3600_000, agent.handle, caller.id);
+    if (seen) return;
+    const owner = this.member(agent.owner_id);
+    this.postAppMessage("team", ch.id, `🔒 Агент ${agent.handle} закрыт хозяином (${owner?.name ?? "?"}) для команды и отвечает только ему. Попросите доступ: хозяин получит уведомление.`, { access: { agent: agent.handle, state: "closed", requester_id: caller.id } }, { rootId });
+  }
+
+  /**
+   * A colleague asks the owner to open a closed agent. The ask is a channel message that names the
+   * owner (so it reaches them); the owner opens the agent from it. One ask per person and agent per hour.
+   */
+  requestAgentAccess(caller: Member, handle: string, channelName: string, rootId: number | null = null): AccessRequestResult {
+    const agent = this.agentByHandle(handle.trim().toLowerCase().replace(/^@/, ""));
+    if (!agent || agent.removed_at) throw new RoomError(404, `no agent ${handle}`);
+    if (agent.owner_id === caller.id) throw new RoomError(400, "это ваш агент: откройте его сами");
+    if (agent.policy === "all") return { message: null, already_open: true, duplicate: false };
+    const ch = this.channelByName(channelName);
+    if (!ch) throw new RoomError(404, `no channel ${channelName}`);
+    if (!ch.agent_ids.includes(agent.id)) throw new RoomError(409, `агента нет в #${ch.name}`);
+    if (rootId !== null) {
+      const root = this.message(rootId);
+      if (!root || root.channel_id !== ch.id) throw new RoomError(400, "root message is not in this channel");
+      rootId = root.root_id ?? root.id;
+    }
+    const owner = this.member(agent.owner_id);
+    if (!owner || !this.isActive(owner.id)) throw new RoomError(409, "хозяин агента отключён");
+    const prev = this.db.query(`SELECT created_at FROM access_requests WHERE agent_id = ? AND requester_id = ?`).get(agent.id, caller.id) as { created_at: number } | null;
+    if (prev && prev.created_at > this.now() - 3600_000) return { message: null, already_open: false, duplicate: true };
+    this.db
+      .query(`INSERT INTO access_requests (agent_id, requester_id, created_at) VALUES (?, ?, ?) ON CONFLICT(agent_id, requester_id) DO UPDATE SET created_at = excluded.created_at`)
+      .run(agent.id, caller.id, this.now());
+    const message = this.postAppMessage(
+      "team",
+      ch.id,
+      `@${owner.name}, ${caller.name} просит открыть агента ${agent.handle} для команды: сейчас он отвечает только вам. Это можно сделать одной кнопкой ниже или в «Мои агенты».`,
+      { access: { agent: agent.handle, state: "request", requester_id: caller.id } },
+      { mentions: [owner.name.toLowerCase()], rootId },
+    );
+    return { message, already_open: false, duplicate: false };
   }
 
   private createInvocation(agent: Agent, ch: Channel, message: Message, author: Author, depth: number, assigned = false): Invocation {
@@ -520,13 +578,13 @@ export class Room {
    * A message from an integration (a Linear event). It has no mentions, so it
    * never calls an agent or pushes to a person, whatever its text says.
    */
-  postAppMessage(app: App, channelId: string, text: string, meta: MessageMeta | null): Message {
+  postAppMessage(app: App, channelId: string, text: string, meta: MessageMeta | null, opts: { rootId?: number | null; mentions?: string[] } = {}): Message {
     if (!this.channel(channelId)) throw new RoomError(404, `no channel ${channelId}`);
     const body = text.trim().slice(0, MAX_TEXT);
     if (!body) throw new RoomError(400, "empty message");
     const r = this.db
-      .query(`INSERT INTO messages (channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, final, meta, created_at) VALUES (?, NULL, 'app', ?, ?, '[]', '[]', NULL, 0, ?, ?) RETURNING id`)
-      .get(channelId, app, body, meta ? JSON.stringify(meta) : null, this.now()) as { id: number };
+      .query(`INSERT INTO messages (channel_id, root_id, author_kind, author_id, text, mentions, files, invocation_id, final, meta, created_at) VALUES (?, ?, 'app', ?, ?, ?, '[]', NULL, 0, ?, ?) RETURNING id`)
+      .get(channelId, opts.rootId ?? null, app, body, JSON.stringify(opts.mentions ?? []), meta ? JSON.stringify(meta) : null, this.now()) as { id: number };
     const message = this.message(r.id)!;
     this.emit("message.created", { message });
     return message;
@@ -761,7 +819,7 @@ export class Room {
     const agent = this.ownAgent(caller, handle);
     const ch = this.channel(root.channel_id)!;
     const why = this.refuseInvocation(agent, ch, { kind: "member", id: caller.id }, caller, 0);
-    if (why) throw new RoomError(409, why);
+    if (why) throw new RoomError(409, why.reason);
     const taken = this.saveTask(root, { status: "taken", assignee_id: caller.id, agent_id: agent.id, updated_by: caller.id });
     const res = this.postMessage(caller, { channel: ch.id, root_id: root.id, text: `@${agent.handle} возьми эту ветку в работу: переписка и файлы выше.` }, { assigned: true });
     return { message: res.message, invocations: res.invocations, task: taken };
