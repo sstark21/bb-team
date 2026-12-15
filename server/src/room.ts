@@ -817,12 +817,6 @@ export class Room {
     return ((this.db.query(`SELECT MAX(id) id FROM events`).get() as { id: number | null }).id ?? 0) as number;
   }
 
-  /** What deploy.sh compares before and after replacing the container: the same copy, nothing lost. */
-  stats(): { instance: string; last_event_id: number; messages: number; members: number } {
-    const count = (table: string) => (this.db.query(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number }).n;
-    return { instance: this.instance(), last_event_id: this.lastEventId(), messages: count("messages"), members: count("members") };
-  }
-
   /** Events after `since`, oldest first; `more` tells the client to page again. */
   eventsSince(since: number, limit = 1000): { events: RoomEvent[]; more: boolean } {
     const rows = this.db.query(`SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?`).all(since, limit + 1) as { id: number; type: string; payload: string; created_at: number }[];

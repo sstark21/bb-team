@@ -12,8 +12,8 @@
 //   agent close <handle>                  answer only the owner (and drop queued guest calls)
 //   invocations [--open]                  recent calls, or the ones taken but not finished
 //   invocation cancel <id> [reason]       close a stuck call; the owner's bb stops its turn
-//   backup [--predeploy]                  run the daily backup now (--predeploy: a separate predeploy-<time> copy)
-//   stats                                 instance=… last_event_id=… messages=… members=… (deploy.sh compares before and after)
+//   backup [--predeploy]                  run the daily backup now (--predeploy: a read-only predeploy-<time> copy, last 5 kept)
+//   stats                                 instance=… last_event_id=… messages=… members=…, read-only (deploy.sh compares before and after)
 //   linear route team|project <key> <channel>   Linear events of a team (FE) or a project (id or name) go to a channel
 //   linear unroute team|project <key>
 //   linear status                         webhook secret set?, routes
@@ -21,8 +21,8 @@
 //   unshare github|linear <key>
 //   shares
 import { join } from "node:path";
-import { runBackup, runPredeployCopy } from "./backup";
-import { missingDatabase } from "./guard";
+import { formatStats, readStats, runBackup, runPredeployCopy } from "./backup";
+import { requireDatabase } from "./guard";
 import { Room, RoomError } from "./room";
 
 const dataDir = process.env.TEAM_DATA_DIR ?? "./data";
@@ -36,11 +36,23 @@ const pos = rest;
 const date = (ms: number | null) => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "-");
 
 const dbPath = join(dataDir, "team.sqlite");
-const missing = missingDatabase(dbPath, backupDir, process.env.TEAM_ALLOW_NEW_DB === "1");
-if (missing) {
-  console.error(`team-admin: ${missing}`);
-  process.exit(1);
+
+// Read-only commands for deploy.sh: no Room (no migrations, never creates a database).
+if (area === "stats" || (area === "backup" && flag("--predeploy"))) {
+  try {
+    if (area === "stats") console.log(formatStats(readStats(dbPath)));
+    else {
+      const r = runPredeployCopy(dbPath, backupDir);
+      console.log(`${r.db}\npruned: ${r.pruned.join(", ") || "-"}`);
+    }
+    process.exit(0);
+  } catch (e) {
+    console.error(`team-admin: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
 }
+
+requireDatabase("team-admin", dbPath, backupDir);
 const room = new Room(dbPath);
 const channelName = (id: string) => room.channel(id)?.name ?? id;
 const printToken = (name: string, token: string) => {
@@ -119,12 +131,6 @@ try {
     for (const s of i.shared) console.log(`${s.kind.padEnd(7)} ${s.key}`);
     for (const r of i.linear_routes) console.log(`linear  ${r.kind === "team" ? r.key : `project ${r.key}`} (routed to #${channelName(r.channel_id)})`);
     if (!i.shared.length && !i.linear_routes.length) console.log("nothing shared: colleagues' calls get only public GitHub content");
-  } else if (area === "backup" && flag("--predeploy")) {
-    const r = runPredeployCopy(room, backupDir);
-    console.log(`${r.db}\npruned: ${r.pruned.join(", ") || "-"}`);
-  } else if (area === "stats") {
-    const s = room.stats();
-    console.log(`instance=${s.instance} last_event_id=${s.last_event_id} messages=${s.messages} members=${s.members}`);
   } else if (area === "backup") {
     const r = runBackup(room, dataDir, backupDir);
     console.log(`${r.db}\nfiles copied: ${r.filesCopied}, pruned: ${r.pruned.join(", ") || "-"}`);
