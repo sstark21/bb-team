@@ -38,6 +38,8 @@ export const RUNS_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS conversations_thread ON conversations (thread_id)`,
   `CREATE TABLE IF NOT EXISTS runs (invocation_id TEXT PRIMARY KEY, conv_key TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, outcome TEXT, reply TEXT, posted_id INTEGER, attempts INTEGER NOT NULL DEFAULT 0, after_seq INTEGER NOT NULL DEFAULT 0, replying_at INTEGER, needs_owner INTEGER NOT NULL DEFAULT 0, note TEXT)`,
   `CREATE INDEX IF NOT EXISTS runs_conv ON runs (conv_key, status)`,
+  // «Сделать PR» made from a guest call's patch
+  `CREATE TABLE IF NOT EXISTS prs (invocation_id TEXT PRIMARY KEY, url TEXT NOT NULL, created_at INTEGER NOT NULL)`,
 ];
 
 export const RUN_STATUSES = ["waiting", "starting", "running", "replying", "done", "failed"] as const;
@@ -169,6 +171,20 @@ export class Runs {
 
   run(invocationId: string): RunRow | null {
     return (this.d.db.prepare(`SELECT * FROM runs WHERE invocation_id = ?`).get(invocationId) as RunRow | undefined) ?? null;
+  }
+  /** A call of this conversation is not finished (the copy is in use). */
+  openIn(convKey: string): boolean {
+    return !!this.d.db.prepare(`SELECT 1 FROM runs WHERE conv_key = ? AND status IN (${sqlList(OPEN_RUN_STATUSES)}) LIMIT 1`).get(convKey);
+  }
+  /** The newest call of this conversation: the one whose patch is in the copy now. */
+  latestIn(convKey: string): RunRow | null {
+    return (this.d.db.prepare(`SELECT * FROM runs WHERE conv_key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(convKey) as RunRow | undefined) ?? null;
+  }
+  prUrl(invocationId: string): string | null {
+    return (this.d.db.prepare(`SELECT url FROM prs WHERE invocation_id = ?`).get(invocationId) as { url: string } | undefined)?.url ?? null;
+  }
+  savePr(invocationId: string, url: string) {
+    this.d.db.prepare(`INSERT OR REPLACE INTO prs (invocation_id, url, created_at) VALUES (?, ?, ?)`).run(invocationId, url, this.now());
   }
   conversation(key: string): ConvRow | null {
     return (this.d.db.prepare(`SELECT * FROM conversations WHERE key = ?`).get(key) as ConvRow | undefined) ?? null;
