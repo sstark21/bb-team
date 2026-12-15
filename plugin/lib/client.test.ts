@@ -1,5 +1,5 @@
 // RoomClient and RoomConnection against a real room server in this process.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,7 @@ beforeAll(() => {
   kotToken = room.addMember("kot").token;
   vasyaToken = room.addMember("vasya").token;
 });
+afterEach(() => jest.useRealTimers());
 afterAll(() => {
   srv.stop();
   room.close();
@@ -106,6 +107,8 @@ test("a mention copied from a prompt is still a mention", async () => {
 });
 
 test("a socket that goes silent (half-open, no close frame) is dropped and reopened with the cursor", async () => {
+  // Virtual time: the watchdog and the retry backoff do not depend on machine load.
+  jest.useFakeTimers();
   class SilentWs {
     static all: SilentWs[] = [];
     onopen: ((ev: unknown) => void) | null = null;
@@ -121,7 +124,7 @@ test("a socket that goes silent (half-open, no close frame) is dropped and reope
     send(d: string) {
       this.sent.push(d);
       // answer the first auth only; later silence (the network is gone, nothing is closed)
-      if (SilentWs.all[0] === this) setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "ready", me: room.memberByName("kot"), server: { version: "0.6.0", minPluginVersion: "0.6.0" }, last_event_id: 0 }) }), 0);
+      if (SilentWs.all[0] === this) setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "ready", me: { name: "kot" }, server: { version: "0.6.0", minPluginVersion: "0.6.0" }, last_event_id: 0 }) }), 0);
     }
     close() {
       this.closed = true; // like a real half-open socket: no onclose follows
@@ -133,10 +136,14 @@ test("a socket that goes silent (half-open, no close frame) is dropped and reope
     { cursor: () => 7, onEvent: () => {}, onInvocations: () => {}, staleMs: 150, backoffMs: 20 },
     SilentWs as never,
   ).start();
-  await until(() => SilentWs.all.length >= 2, 2000);
+  jest.advanceTimersByTime(0); // onopen, auth, ready
+  expect(SilentWs.all.length).toBe(1);
+  for (let t = 0; t < 2000 && SilentWs.all.length < 2; t += 10) jest.advanceTimersByTime(10);
+  expect(SilentWs.all.length).toBe(2);
   expect(SilentWs.all[0]!.closed).toBe(true);
   expect(JSON.parse(SilentWs.all[1]!.sent[0]!).since).toBe(7);
   conn.stop();
+  jest.useRealTimers();
 });
 
 test("catch-up reads every page (>500 missed events) and applies each event once, even next to the live queue", async () => {
