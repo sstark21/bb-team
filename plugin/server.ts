@@ -30,6 +30,7 @@ import {
   channelSchema,
   invocationSchema,
   MAX_FILE_BYTES,
+  guessMime,
   memberRowSchema,
   memberSchema,
   messageSchema,
@@ -983,7 +984,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         for (const f of files ?? []) {
           const bytes = Buffer.from(f.dataBase64, "base64");
           if (bytes.length > MAX_FILE_BYTES) throw refuse("invalid", `${f.name}: больше 25 МБ`);
-          ids.push((await c.upload(new Uint8Array(bytes), f.name, f.mime || "application/octet-stream")).file.id);
+          ids.push((await c.upload(new Uint8Array(bytes), f.name, guessMime(f.name, f.mime))).file.id);
         }
         const r = await c.post({ channel: channel.replace(/^#/, ""), text, root_id: rootId ?? null, file_ids: ids });
         upsertMessage(r.message);

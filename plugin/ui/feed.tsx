@@ -1,6 +1,7 @@
 // Messages: file chips, one message, the feed.
 import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@get-bb/plugin-sdk/app";
+import { isMarkdownFile } from "../lib/protocol";
 import type { PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
 import { AssignButton, TaskChip } from "./tasks";
 import { IssueDialog, LinkCards } from "./cards";
@@ -10,6 +11,52 @@ const fileCache = new Map<string, Promise<{ name: string; mime: string; dataBase
 function fetchFile(rpc: Rpc, id: string) {
   if (!fileCache.has(id)) fileCache.set(id, rpc.call("file", { id }).catch((e) => (fileCache.delete(id), Promise.reject(e))));
   return fileCache.get(id)!;
+}
+
+const MD_PREVIEW_LIMIT = 512 * 1024;
+
+/** A .md attachment: a card with name and size; the body renders on demand (big files are not read until asked). */
+function MarkdownCard({ f, rpc, download, busy }: { f: FileMeta; rpc: Rpc; download: () => void; busy: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const tooBig = f.size > MD_PREVIEW_LIMIT;
+  const toggle = async () => {
+    setOpen(!open);
+    if (open || text !== null) return;
+    try {
+      const r = await fetchFile(rpc, f.id);
+      const bytes = Uint8Array.from(atob(r.dataBase64), (c) => c.charCodeAt(0));
+      setText(new TextDecoder().decode(bytes));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <div className="w-full max-w-2xl rounded-md border border-border text-xs">
+      <div className="flex items-center gap-2 px-2 py-1">
+        <span aria-hidden>📝</span>
+        <span className="max-w-[16rem] truncate font-medium">{f.name}</span>
+        <span className="text-muted-foreground">{sizeText(f.size)}</span>
+        <span className="ml-auto flex gap-3">
+          {tooBig ? null : (
+            <button type="button" onClick={() => void toggle()} className="text-muted-foreground hover:text-foreground">
+              {open ? "свернуть" : "открыть"}
+            </button>
+          )}
+          <button type="button" onClick={download} disabled={busy} className="text-muted-foreground hover:text-foreground">
+            скачать
+          </button>
+        </span>
+      </div>
+      {tooBig ? <div className="border-t border-border px-2 py-1 text-muted-foreground">Файл больше 512 КБ: просмотр отключён, скачайте его.</div> : null}
+      {open ? (
+        <div className="max-h-96 overflow-y-auto border-t border-border px-3 py-2">
+          {err ? <span className="text-destructive">{err}</span> : text === null ? <span className="text-muted-foreground">загружаю…</span> : <Markdown content={text} className="text-sm [overflow-wrap:anywhere]" />}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function FileChip({ f, rpc }: { f: FileMeta; rpc: Rpc }) {
@@ -34,6 +81,7 @@ function FileChip({ f, rpc }: { f: FileMeta; rpc: Rpc }) {
       setBusy(false);
     }
   };
+  if (isMarkdownFile(f)) return <MarkdownCard f={f} rpc={rpc} download={download} busy={busy} />;
   if (img)
     return (
       <button type="button" onClick={download} title={`${f.name} · скачать`} className="block">

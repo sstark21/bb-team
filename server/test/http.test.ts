@@ -220,3 +220,14 @@ test("team-admin: open agents, closing one, open calls, cancelling one", async (
   expect(room.invocation(inv.id)!.error).toBe("отменено администратором");
   room.close();
 });
+
+test("a .md upload is accepted and stored as text/markdown even without a type", async () => {
+  const { token } = room.addMember("mdguy");
+  const r = await fetch(`${srv.url}/api/files`, { method: "POST", headers: { authorization: `Bearer ${token}`, "x-file-name": encodeURIComponent("план.md") }, body: "# Hi\n" });
+  expect(r.status).toBe(201);
+  const { file } = (await r.json()) as { file: { id: string; mime: string; name: string } };
+  expect(file.mime).toBe("text/markdown");
+  const got = await fetch(`${srv.url}/api/files/${file.id}`, { headers: { authorization: `Bearer ${token}` } });
+  expect(got.headers.get("content-type")).toBe("text/markdown");
+  expect(await got.text()).toBe("# Hi\n");
+});

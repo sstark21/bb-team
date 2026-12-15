@@ -1,6 +1,7 @@
 // The composer: text with @ suggestions, attachments, send.
 import { useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent } from "react";
+import { guessMime } from "../lib/protocol";
 import { btnPrimary, errText, MAX_FILE, sizeText, type Mentionable, type PendingFile, type Rpc } from "./common";
 
 export function Composer({ rpc, channel, rootId, mentionables, disabled, placeholder }: { rpc: Rpc; channel: string; rootId: number | null; mentionables: Mentionable[]; disabled: boolean; placeholder: string }) {
@@ -46,7 +47,7 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
       const buf = new Uint8Array(await f.arrayBuffer());
       let bin = "";
       for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-      out.push({ name: f.name, mime: f.type || "application/octet-stream", dataBase64: btoa(bin), size: f.size });
+      out.push({ name: f.name, mime: guessMime(f.name, f.type), dataBase64: btoa(bin), size: f.size });
     }
     setFiles((prev) => [...prev, ...out].slice(0, 10));
   };
@@ -150,7 +151,15 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
           ))}
         </div>
       ) : null}
-      <div className="flex items-end gap-2 rounded-lg border border-border bg-background px-2 py-1.5 focus-within:ring-1 focus-within:ring-ring">
+      <div
+        className="flex items-end gap-2 rounded-lg border border-border bg-background px-2 py-1.5 focus-within:ring-1 focus-within:ring-ring"
+        onDragOver={(e) => e.dataTransfer.types.includes("Files") && e.preventDefault()}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files.length) return;
+          e.preventDefault();
+          void addFiles(e.dataTransfer.files);
+        }}
+      >
         <button type="button" className="pb-1 text-muted-foreground hover:text-foreground" title="Прикрепить файлы" onClick={() => picker.current?.click()} disabled={disabled}>
           📎
         </button>
