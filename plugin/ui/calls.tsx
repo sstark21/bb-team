@@ -63,7 +63,7 @@ export function CallCard({ call, rpc }: { call: PageCall; rpc: Rpc }) {
             Войти
           </button>
         )}
-        <button type="button" className={btn} disabled={busy} title="Завершить созвон для всех в чате" onClick={() => run(() => rpc.call("callEnd", { rootId: call.root_id }))}>
+        <button type="button" className={btn} disabled={busy} title="Закрывает звонок в чате, участников из Jitsi не отключает" onClick={() => run(() => rpc.call("callEnd", { rootId: call.root_id }))}>
           Завершить
         </button>
       </div>

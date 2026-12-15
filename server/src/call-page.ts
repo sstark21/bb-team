@@ -19,9 +19,17 @@ const html = `<!doctype html>
 (() => {
   const note = document.getElementById("note");
   const say = (t) => { note.hidden = !t; note.textContent = t; };
+  // The fragment holds the JWT and the ticket: take it out of the address at once,
+  // so it does not stay in history or a copied link. This tab keeps it for a reload.
+  let raw = location.hash.slice(1);
+  history.replaceState(null, "", location.pathname + location.search);
+  try {
+    if (raw) sessionStorage.setItem("bb-team-call", raw);
+    else raw = sessionStorage.getItem("bb-team-call") || "";
+  } catch {}
   let d;
   try {
-    d = JSON.parse(atob(location.hash.slice(1).replace(/-/g, "+").replace(/_/g, "/")));
+    d = JSON.parse(atob(raw.replace(/-/g, "+").replace(/_/g, "/")));
   } catch { return say("Ссылка на созвон повреждена. Откройте его заново из чата."); }
   if (!/^vpaas-magic-cookie-[a-zA-Z0-9]+$/.test(d.appId) || !/^[\\w-]+$/.test(d.room)) return say("Ссылка на созвон повреждена.");
   let timer = null;

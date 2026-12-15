@@ -44,12 +44,15 @@ const SCHEMA = [
 const b64url = (v: string | Buffer) => Buffer.from(v).toString("base64url");
 
 export class Calls {
+  /** Signs presence tickets. Held in memory: the presence route is public and must not read the database to refuse a request. */
+  private readonly secret: string;
   constructor(
     private readonly room: Room,
     readonly jaas: JaasConfig | null,
   ) {
     for (const s of SCHEMA) room.db.exec(s);
     room.db.query(`INSERT OR IGNORE INTO meta (key, value) VALUES ('call_secret', ?)`).run(randomBytes(32).toString("hex"));
+    this.secret = (room.db.query(`SELECT value FROM meta WHERE key = 'call_secret'`).get() as { value: string }).value;
   }
 
   private get db() {
@@ -137,8 +140,7 @@ export class Calls {
   }
 
   private mac(payload: string): string {
-    const secret = (this.db.query(`SELECT value FROM meta WHERE key = 'call_secret'`).get() as { value: string }).value;
-    return createHmac("sha256", secret).update(payload).digest("base64url");
+    return createHmac("sha256", this.secret).update(payload).digest("base64url");
   }
   private ticket(callId: string, memberId: string, exp: number): string {
     const payload = `${callId}.${memberId}.${exp}`;

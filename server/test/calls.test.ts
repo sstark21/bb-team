@@ -139,6 +139,19 @@ test("a call longer than the JWT stays alive while its page reports", () => {
   expect(calls.list()[0]).toMatchObject({ active: [anna.id], ended_at: null });
 });
 
+test("a bad ticket is refused without reading the database", () => {
+  const calls = jaas();
+  const query = room.db.query;
+  room.db.query = (() => {
+    throw new Error("database was read");
+  }) as never;
+  try {
+    expect(() => calls.presence("call_1.m_1.9999999999.forged", "in")).toThrow("unauthorized");
+  } finally {
+    room.db.query = query;
+  }
+});
+
 test("an ended call takes no joins and no presence", () => {
   const calls = jaas();
   const { call } = calls.start(anna, "general");
