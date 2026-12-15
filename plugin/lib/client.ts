@@ -133,7 +133,8 @@ export class RoomClient {
   }
   /** The plugin archive the room serves (its sources and production dependencies): the self-update installs it. */
   async pluginArchive(): Promise<Uint8Array> {
-    const res = await this.fetchImpl(`${this.url}/api/plugin.tar.gz`, { headers: { authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(300_000) });
+    // code that will run with full trust: from the room's own address only, the token never follows a redirect
+    const res = await this.fetchImpl(`${this.url}/api/plugin.tar.gz`, { headers: { authorization: `Bearer ${this.token}` }, redirect: "error", signal: AbortSignal.timeout(300_000) });
     if (!res.ok) throw new RoomHttpError(res.status, `plugin archive: HTTP ${res.status}`);
     return new Uint8Array(await res.arrayBuffer());
   }

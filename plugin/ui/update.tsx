@@ -2,16 +2,16 @@
 // something to say (a new version, an update in progress, its result), and the
 // version with the "update automatically" switch at the bottom of the sidebar.
 import { useState } from "react";
+import type { UpdateAction } from "../lib/update";
 import type { TeamState } from "../server";
 import { btn, errText, type Rpc } from "./common";
 
 type Update = TeamState["update"];
-type Action = "apply" | "check" | "auto-on" | "auto-off" | "dismiss";
 
 function useUpdateAction(rpc: Rpc, reload: () => void) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const run = (action: Action) => {
+  const run = (action: UpdateAction) => {
     setBusy(true);
     rpc
       .call("update", { action })

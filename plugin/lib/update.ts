@@ -18,23 +18,39 @@
 //   updater writes what it expects ("update:pending"); the next generation (or this
 //   one, if bb rolled back) reads it and reports success or the error.
 // - Automatic updates (on by default) wait while a post or an agent call is in
-//   progress, and do not retry a version that failed.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+//   progress, and do not retry a version whose install failed. A download that
+//   failed (network) is retried after RETRY_MS.
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { z } from "zod";
+import type { BusyReason } from "./runs";
 
 export type SourceKind = "archive" | "git" | "dev" | "other";
 export type InstallSource = { kind: SourceKind; display: string; path: string | null };
 export type GitCandidate = { version: string; label: string } | null;
 export type JobState = { state: "running" } | { state: "ok" } | { state: "failed"; error: string } | { state: "unknown" };
 
-/** Hours between checks of a git source (an archive source needs no check: the server says its version on connect). */
+/** Between checks of a git source (an archive source needs no check: the server says its version on connect). */
 export const GIT_CHECK_MS = 6 * 3600_000;
+/** After a failed download (network, the room restarting) the next automatic try waits this long. */
+export const RETRY_MS = 10 * 60_000;
 /** How long a started update may take before the updater gives up on it. */
 export const UPDATE_TIMEOUT_MS = 15 * 60_000;
 const POLL_MS = 2_000;
 /** A job that finished while this (old) generation keeps running this long was rolled back. */
 const OK_GRACE_MS = 60_000;
+
+export const UPDATE_ACTIONS = ["check", "apply", "auto-on", "auto-off", "dismiss"] as const;
+export type UpdateAction = (typeof UPDATE_ACTIONS)[number];
+export type UpdateBusy = BusyReason;
+const BUSY_TEXT: Record<UpdateBusy, string> = {
+  sending: "отправляется сообщение",
+  claiming: "запускается вызов агента",
+  starting: "запускается вызов агента",
+  running: "агент работает над вызовом",
+  replying: "агент отправляет ответ",
+};
 
 export const updateViewSchema = z.object({
   installed: z.string(),
@@ -67,16 +83,28 @@ const inside = (child: string, parent: string) => {
   return r === "" || (!r.startsWith("..") && !r.startsWith(sep) && !/^[a-zA-Z]:/.test(r));
 };
 
+const realOrSame = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+
 /**
  * Which way this install updates. `requested` is bb's requested source
- * (path:/…, git:…, a bare https URL, npm:…, builtin:…).
+ * (path:/…, path:~/…, git:…, a bare https URL, npm:…, builtin:…). Paths are
+ * compared after `~` and symbolic links are resolved: a link into a checkout is dev.
  */
-export function classifySource(requested: string, o: { home: string; managedRoot: string; exists: (p: string) => boolean }): InstallSource {
-  if (requested.startsWith("path:") || requested.startsWith("/")) {
-    const path = requested.replace(/^path:/, "");
-    if (inside(path, o.managedRoot)) return { kind: "archive", display: requested, path };
+export function classifySource(requested: string, o: { home: string; managedRoot: string; exists: (p: string) => boolean; realpath?: (p: string) => string }): InstallSource {
+  const real = o.realpath ?? realOrSame;
+  if (requested.startsWith("path:") || requested.startsWith("/") || requested.startsWith("~")) {
+    const raw = requested.replace(/^path:/, "");
+    const path = real(raw === "~" ? o.home : raw.startsWith("~/") ? join(o.home, raw.slice(2)) : raw);
+    const home = real(o.home);
+    if (inside(path, real(o.managedRoot))) return { kind: "archive", display: requested, path };
     // a git checkout (the owner's working copy, a worktree): updating it is git pull
-    for (let d = path; d !== o.home && d !== dirname(d); d = dirname(d)) if (o.exists(join(d, ".git"))) return { kind: "dev", display: requested, path };
+    for (let d = path; d !== home && d !== dirname(d); d = dirname(d)) if (o.exists(join(d, ".git"))) return { kind: "dev", display: requested, path };
     return { kind: "archive", display: requested, path };
   }
   if (requested.startsWith("git:") || /^https?:\/\//.test(requested)) return { kind: "git", display: requested, path: null };
@@ -110,6 +138,56 @@ export function plan(i: { installed: string; recommended: string | null | undefi
   }
 }
 
+/**
+ * Why a .tar.gz must not be unpacked, or null. Only regular files and directories
+ * under plugin/, relative, without `..`: no links (symbolic or hard), devices or
+ * fifos. Reads the ustar headers itself (pax and GNU long names included), so the
+ * check does not depend on what the local tar refuses by default.
+ */
+export function unsafeArchive(gz: Uint8Array): string | null {
+  let tar: Buffer;
+  try {
+    tar = gunzipSync(gz);
+  } catch {
+    return "архив повреждён (не gzip)";
+  }
+  const str = (b: Buffer) => {
+    const z = b.indexOf(0);
+    return b.subarray(0, z < 0 ? b.length : z).toString("utf8");
+  };
+  let longName: string | null = null;
+  let off = 0;
+  while (off + 512 <= tar.length) {
+    const h = tar.subarray(off, off + 512);
+    if (h.every((x) => x === 0)) break; // end of archive
+    const size = parseInt(str(h.subarray(124, 136)).trim() || "0", 8);
+    if (!Number.isFinite(size) || size < 0) return "архив повреждён (размер)";
+    const type = String.fromCharCode(h[156]!) || "0";
+    const data = tar.subarray(off + 512, off + 512 + size);
+    const prefix = h.subarray(257, 263).toString("latin1").startsWith("ustar") ? str(h.subarray(345, 500)) : "";
+    const name = longName ?? (prefix ? `${prefix}/${str(h.subarray(0, 100))}` : str(h.subarray(0, 100)));
+    off += 512 + Math.ceil(size / 512) * 512;
+    if (type === "x") {
+      // pax extended header: "<len> path=<name>\n" for the next entry; a linkpath means a link
+      const rec = data.toString("utf8");
+      if (/\d+ linkpath=/.test(rec)) return "в архиве есть ссылка";
+      const m = rec.match(/\d+ path=([^\n]*)\n/);
+      longName = m ? m[1]! : null;
+      continue;
+    }
+    if (type === "g") continue; // global pax header: no names
+    if (type === "L") {
+      longName = str(data);
+      continue;
+    }
+    longName = null;
+    if (type !== "0" && type !== "\0" && type !== "5" && type !== "7") return `в архиве запись недопустимого типа (${type === "1" ? "жёсткая ссылка" : type === "2" ? "символическая ссылка" : type}): ${name}`;
+    const parts = name.replace(/\/+$/, "").split("/");
+    if (name.startsWith("/") || /^[a-zA-Z]:/.test(name) || parts.includes("..") || parts[0] !== "plugin") return `в архиве недопустимый путь: ${name}`;
+  }
+  return null;
+}
+
 /** Release directories of the updater other than `keep`, oldest first, minus the newest one (kept for a rollback). */
 export function releasesToPrune(names: string[], keep: string | null): string[] {
   const stamp = (n: string) => Number(n.split("-").at(-1)) || 0;
@@ -140,8 +218,8 @@ export type UpdaterDeps = {
   extract(bytes: Uint8Array, dir: string): Promise<void>;
   install(source: string): Promise<{ jobId: string }>;
   installJob(jobId: string): Promise<JobState>;
-  /** Why an update must wait now (a post, an agent call starting or answering), or null. */
-  busy(): string | null;
+  /** Why an update must wait now (a post, an agent call starting, running or answering), or null. */
+  busy(): UpdateBusy | null;
   changed(): void;
   log(kind: string, text: string): void;
   now?: () => number;
@@ -151,6 +229,15 @@ export type UpdaterDeps = {
 };
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** A failure worth another try later (the network, the room restarting, bb not answering): the version is not marked failed. */
+class Transient extends Error {}
+const transient = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
+  try {
+    return await fn();
+  } catch (e) {
+    throw new Transient(`${what}: ${errText(e)}`);
+  }
+};
 
 export class Updater {
   private auto = true;
@@ -160,6 +247,8 @@ export class Updater {
   private git: { candidate: GitCandidate; at: number } | null = null;
   private src: InstallSource | null = null;
   private queued = false;
+  /** No automatic try before this time (after a failed download). */
+  private retryAt = 0;
   private applying = false;
   private poll: ReturnType<typeof setInterval> | null = null;
   private okSince: number | null = null;
@@ -259,7 +348,7 @@ export class Updater {
       this.queued = false;
       return;
     }
-    const wanted = this.queued || (this.auto && this.failedTarget !== p.target);
+    const wanted = this.queued || (this.auto && this.failedTarget !== p.target && this.now() >= this.retryAt);
     if (!wanted || this.d.busy()) return;
     this.queued = false;
     await this.run(p).catch(() => {});
@@ -272,40 +361,60 @@ export class Updater {
     const p = this.current();
     if (p.state !== "available") return p.state === "current" ? `уже последняя версия (${this.d.installed})` : (p.note ?? "обновлять нечего");
     const busy = this.d.busy();
-    if (busy) {
-      this.queued = true;
-      this.d.changed();
-      return `${busy}: обновлю до ${p.target}, как только закончится`;
-    }
-    await this.run(p);
-    return `обновляю до ${p.target}: плагин перезапустится`;
+    if (busy) return this.defer(busy, p.target);
+    const started = await this.run(p);
+    return started === true ? `обновляю до ${p.target}: плагин перезапустится` : this.defer(started, p.target);
   }
 
-  private async run(p: Extract<Plan, { state: "available" }>) {
+  /** Busy: the update starts on a later tick, when the plugin is free. */
+  private defer(busy: UpdateBusy, target: string): string {
+    this.queued = true;
+    this.d.changed();
+    return `${BUSY_TEXT[busy]}: обновлю до ${target}, как только закончится`;
+  }
+
+  /**
+   * Download, unpack, check, then install. Busy is checked again right before the
+   * install (a call may have been taken during the download): then nothing is
+   * installed, the release is dropped and the reason returned.
+   */
+  private async run(p: Extract<Plan, { state: "available" }>): Promise<true | UpdateBusy> {
     this.applying = true;
     this.d.changed();
     let dir: string | null = null;
     try {
       const pending: Pending = { via: p.via, jobId: null, from: this.d.installed, to: p.target, dir: null, at: this.now() };
       if (p.via === "archive") {
+        const bytes = await transient("не скачался архив с сервера комнаты", () => this.d.download());
+        const bad = unsafeArchive(bytes);
+        if (bad) throw new Error(bad);
         dir = join(this.releasesRoot, `${p.target}-${this.now()}`);
         mkdirSync(dir, { recursive: true });
-        await this.d.extract(await this.d.download(), dir);
+        await this.d.extract(bytes, dir);
         this.verify(join(dir, "plugin"), p.target);
-        pending.dir = dir;
-        // written before the install: it replaces this generation, the next one reads it
-        await this.save((this.pending = pending));
-        pending.jobId = (await this.d.install(`path:${join(dir, "plugin")}`)).jobId;
-      } else {
-        await this.save((this.pending = pending));
-        pending.jobId = (await this.d.gitUpdate(p.expected!)).jobId;
       }
+      const busy = this.d.busy();
+      if (busy) {
+        if (dir) rmSync(dir, { recursive: true, force: true });
+        this.d.log("update", `${p.target}: ${busy} — install postponed`);
+        return busy;
+      }
+      // written before the install: it replaces this generation, the next one reads it
+      pending.dir = dir;
+      await this.save((this.pending = pending));
+      pending.jobId = dir
+        ? (await transient("bb не принял установку", () => this.d.install(`path:${join(dir!, "plugin")}`))).jobId
+        : (await transient("bb не принял обновление", () => this.d.gitUpdate(p.expected!))).jobId;
       await this.save(pending);
       this.d.log("update", `started ${p.via} update ${pending.from} → ${pending.to} (job ${pending.jobId})`);
       this.watch();
+      return true;
     } catch (e) {
       if (dir && !this.pending?.jobId) rmSync(dir, { recursive: true, force: true });
-      await this.finish(false, `Не удалось обновить до ${p.target}: ${errText(e)}`, p.target);
+      if (e instanceof Transient) {
+        this.retryAt = this.now() + RETRY_MS;
+        await this.finish(false, `Не удалось обновить до ${p.target}: ${e.message}. Повторю через ${RETRY_MS / 60_000} минут`);
+      } else await this.finish(false, `Не удалось обновить до ${p.target}: ${errText(e)}`, p.target);
       throw e;
     } finally {
       this.applying = false;
@@ -356,7 +465,7 @@ export class Updater {
   private async fail(p: Pending, error: string) {
     this.stopWatch();
     // never delete the directory this generation runs from
-    if (p.dir && !(this.src?.path && inside(this.src.path, p.dir))) rmSync(p.dir, { recursive: true, force: true });
+    if (p.dir && !(this.src?.path && inside(this.src.path, realOrSame(p.dir)))) rmSync(p.dir, { recursive: true, force: true });
     await this.finish(false, `Не удалось обновить до ${p.to}: ${error}`, p.to);
   }
 
@@ -379,14 +488,16 @@ export class Updater {
 
   /** Old releases of the updater: keep the running one and the one before it. */
   private prune() {
-    if (this.src?.kind !== "archive" || !this.src.path || !inside(this.src.path, this.releasesRoot)) return;
-    const running = relative(this.releasesRoot, this.src.path).split(sep)[0] ?? null;
+    // the source path is resolved (classifySource), so is the root it is compared with
+    const root = realOrSame(this.releasesRoot);
+    if (this.src?.kind !== "archive" || !this.src.path || !inside(this.src.path, root)) return;
+    const running = relative(root, this.src.path).split(sep)[0] ?? null;
     let names: string[];
     try {
-      names = readdirSync(this.releasesRoot);
+      names = readdirSync(root);
     } catch {
       return;
     }
-    for (const n of releasesToPrune(names, running)) rmSync(join(this.releasesRoot, n), { recursive: true, force: true });
+    for (const n of releasesToPrune(names, running)) rmSync(join(root, n), { recursive: true, force: true });
   }
 }

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classifySource, cmpVersion, plan, releasesToPrune, Updater, type GitCandidate, type InstallSource, type JobState, type UpdaterDeps } from "./update";
+import { gzipSync } from "node:zlib";
+import { classifySource, cmpVersion, plan, releasesToPrune, RETRY_MS, unsafeArchive, Updater, type GitCandidate, type InstallSource, type JobState, type UpdateBusy, type UpdaterDeps } from "./update";
 
 test("versions compare numerically; anything else sorts lowest", () => {
   expect(cmpVersion("0.10.0", "0.9.9")).toBeGreaterThan(0);
@@ -74,7 +76,10 @@ type World = {
   kv: Map<string, unknown>;
   source: string;
   recommended: string | null;
-  busy: string | null;
+  busy: UpdateBusy | null;
+  /** Becomes busy while the archive downloads (a call taken meanwhile). */
+  busyDuringDownload: UpdateBusy | null;
+  downloadError: string | null;
   installs: string[];
   installJob: JobState;
   gitUpdates: string[];
@@ -90,6 +95,8 @@ function world(over: Partial<World> = {}): World {
     source: `path:${join(root, "managed", "plugin")}`,
     recommended: "0.7.0",
     busy: null,
+    busyDuringDownload: null,
+    downloadError: null,
     installs: [],
     installJob: { state: "running" },
     gitUpdates: [],
@@ -113,13 +120,15 @@ function updater(w: World, installed: string) {
     gitCheck: async () => w.git,
     gitUpdate: async (expected) => (w.gitUpdates.push(expected), { jobId: "upd_1" }),
     gitJob: async () => w.installJob,
-    download: async () => new Uint8Array([1]),
-    extract: async (_bytes, dir) => {
-      const p = join(dir, "plugin");
-      mkdirSync(join(p, "node_modules", "zod"), { recursive: true });
-      writeFileSync(join(p, "package.json"), JSON.stringify({ name: "bb-plugin-team", version: w.archiveVersion }));
-      writeFileSync(join(p, "server.ts"), "");
-      writeFileSync(join(p, "node_modules", "zod", "package.json"), "{}");
+    download: async () => {
+      if (w.downloadError) throw new Error(w.downloadError);
+      if (w.busyDuringDownload) w.busy = w.busyDuringDownload;
+      return archive(w.archiveVersion);
+    },
+    extract: async (bytes, dir) => {
+      writeFileSync(join(dir, "a.tgz"), bytes);
+      execFileSync("tar", ["-xzf", join(dir, "a.tgz"), "-C", dir]);
+      rmSync(join(dir, "a.tgz"));
     },
     install: async (source) => (w.installs.push(source), { jobId: "job_1" }),
     installJob: async () => w.installJob,
@@ -130,6 +139,21 @@ function updater(w: World, installed: string) {
     pollMs: 5,
   };
   return new Updater(deps);
+}
+
+/** A plugin archive as the room serves it (made by the system tar). */
+function archive(version: string): Uint8Array {
+  const stage = mkdtempSync(join(root, "stage-"));
+  const p = join(stage, "plugin");
+  mkdirSync(join(p, "node_modules", "zod", "v4", "a-rather-long-directory-name-to-need-a-long-path-header-in-the-tar-archive-format"), { recursive: true });
+  writeFileSync(join(p, "package.json"), JSON.stringify({ name: "bb-plugin-team", version }));
+  writeFileSync(join(p, "server.ts"), "");
+  writeFileSync(join(p, "node_modules", "zod", "package.json"), "{}");
+  writeFileSync(join(p, "node_modules", "zod", "v4", "a-rather-long-directory-name-to-need-a-long-path-header-in-the-tar-archive-format", "index-with-a-long-file-name.js"), "");
+  execFileSync("tar", ["-czf", join(stage, "a.tgz"), "-C", stage, "plugin"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  const bytes = new Uint8Array(readFileSync(join(stage, "a.tgz")));
+  rmSync(stage, { recursive: true, force: true });
+  return bytes;
 }
 
 const releases = () => (existsSync(join(root, "managed", "releases")) ? readdirSync(join(root, "managed", "releases")) : []);
@@ -160,7 +184,7 @@ describe("archive install (path outside a git checkout)", () => {
   });
 
   test("never while a post or an agent call is in progress; the button queues the update until it is free", async () => {
-    const w = world({ busy: "агент работает над вызовом" });
+    const w = world({ busy: "running" });
     const u = updater(w, "0.6.1");
     await u.start();
     await u.tick();
@@ -230,6 +254,37 @@ describe("archive install (path outside a git checkout)", () => {
     expect(u.view().result?.ok).toBe(false);
   });
 
+  test("a call taken while the archive downloads: nothing is installed, the release is dropped, the update waits", async () => {
+    const w = world({ busyDuringDownload: "starting" });
+    const u = updater(w, "0.6.1");
+    await u.start();
+    expect(await u.apply()).toContain("запускается вызов агента: обновлю до 0.7.0");
+    expect(w.installs).toHaveLength(0);
+    expect(releases()).toEqual([]);
+    expect(u.view()).toMatchObject({ state: "available", queued: true, result: null });
+    w.busy = null;
+    w.busyDuringDownload = null;
+    await u.tick();
+    expect(w.installs).toHaveLength(1);
+    u.stop();
+  });
+
+  test("a failed download is not a failed version: automatic updates try again after a pause", async () => {
+    const w = world({ downloadError: "fetch failed" });
+    const u = updater(w, "0.6.1");
+    await u.start();
+    await u.tick();
+    expect(u.view().result?.text).toContain("не скачался архив с сервера комнаты: fetch failed");
+    expect(w.kv.get("update:failedTarget")).toBeUndefined();
+    w.downloadError = null;
+    await u.tick(); // too soon
+    expect(w.installs).toHaveLength(0);
+    w.now += RETRY_MS;
+    await u.tick();
+    expect(w.installs).toHaveLength(1);
+    u.stop();
+  });
+
   test("an old server that names no version: nothing happens", async () => {
     const w = world({ recommended: null });
     const u = updater(w, "0.6.1");
@@ -278,5 +333,67 @@ describe("dev and git installs", () => {
     expect(asked).toBe(1);
     await u.check(true);
     expect(asked).toBe(2);
+  });
+});
+
+// ------------------------------------------------------------------ archive contents
+
+/** One tar entry: a 512-byte ustar header plus data. */
+function entry(name: string, type: string, data = "", linkname = ""): Buffer {
+  const h = Buffer.alloc(512);
+  h.write(name, 0, 100, "utf8");
+  h.write("0000644\0", 100);
+  h.write("0000000\0", 108);
+  h.write("0000000\0", 116);
+  h.write(Buffer.byteLength(data).toString(8).padStart(11, "0") + "\0", 124);
+  h.write("00000000000\0", 136);
+  h.write(type, 156);
+  h.write(linkname, 157, 100);
+  h.write("ustar\0" + "00", 257, "latin1");
+  h.fill(" ", 148, 156);
+  let sum = 0;
+  for (const b of h) sum += b;
+  h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "latin1");
+  const body = Buffer.alloc(Math.ceil(Buffer.byteLength(data) / 512) * 512);
+  body.write(data);
+  return Buffer.concat([h, body]);
+}
+const tgz = (...entries: Buffer[]) => new Uint8Array(gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)])));
+const pax = (key: string, value: string) => {
+  const rec = (n: number) => `${n} ${key}=${value}\n`;
+  let n = rec(0).length;
+  while (rec(n).length !== n) n = rec(n).length;
+  return rec(n);
+};
+
+describe("archive contents are checked before unpacking", () => {
+  test("the room's archive made by tar (long names included) passes", () => {
+    expect(unsafeArchive(archive("0.7.0"))).toBeNull();
+  });
+  test("links, paths outside plugin/, absolute paths and .. are refused, also through long-name headers", () => {
+    expect(unsafeArchive(tgz(entry("plugin/x", "2", "", "/etc/passwd")))).toContain("символическая ссылка");
+    expect(unsafeArchive(tgz(entry("plugin/x", "1", "", "plugin/y")))).toContain("жёсткая ссылка");
+    expect(unsafeArchive(tgz(entry("plugin/../../.zshrc", "0", "x")))).toContain("недопустимый путь");
+    expect(unsafeArchive(tgz(entry("/tmp/plugin/x", "0", "x")))).toContain("недопустимый путь");
+    expect(unsafeArchive(tgz(entry("other/x", "0", "x")))).toContain("недопустимый путь");
+    expect(unsafeArchive(tgz(entry("./PaxHeaders/x", "x", pax("path", "plugin/../../evil")), entry("plugin/ok", "0", "x")))).toContain("plugin/../../evil");
+    expect(unsafeArchive(tgz(entry("././@LongLink", "L", "plugin/../../evil\0"), entry("plugin/ok", "0", "x")))).toContain("plugin/../../evil");
+    expect(unsafeArchive(tgz(entry("./PaxHeaders/x", "x", pax("linkpath", "/etc")), entry("plugin/ok", "0", "x")))).toContain("ссылка");
+    expect(unsafeArchive(tgz(entry("plugin/dev", "3")))).toContain("недопустимого типа");
+    expect(unsafeArchive(new Uint8Array([1, 2, 3]))).toContain("не gzip");
+  });
+});
+
+describe("install source behind links and ~", () => {
+  test("a symbolic link into a git checkout is dev; ~ is the home directory", () => {
+    const home = join(root, "home");
+    mkdirSync(join(home, "work", "bb-team", ".git"), { recursive: true });
+    mkdirSync(join(home, "work", "bb-team", "plugin"));
+    mkdirSync(join(home, "links"));
+    symlinkSync(join(home, "work", "bb-team", "plugin"), join(home, "links", "team"));
+    const o = { home, managedRoot: join(home, ".bb", "team-plugin"), exists: existsSync };
+    expect(classifySource(`path:${join(home, "links", "team")}`, o).kind).toBe("dev");
+    expect(classifySource("path:~/work/bb-team/plugin", o).kind).toBe("dev");
+    expect(classifySource("path:~/.bb/team-plugin/plugin", o).kind).toBe("archive");
   });
 });

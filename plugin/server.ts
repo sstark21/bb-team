@@ -14,7 +14,7 @@
 // Config: ~/.bb/plugins/team/team.env with TEAM_URL and TEAM_TOKEN (0600,
 // filled through `bb secret request`, the same way as the hub plugin).
 import { execFile } from "node:child_process";
-import { readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { defineRpcContract, experimental_PluginRpcRefusal as Refusal, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -60,7 +60,8 @@ import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/r
 import { findTurn, type TurnEvent } from "./lib/turns";
 import { issueDraft, issueReply } from "./lib/issue";
 import { linkData, pageCard, Unfurler, type GithubAuth, type PageCard } from "./lib/unfurl";
-import { Updater, updateViewSchema, type JobState } from "./lib/update";
+import { UPDATE_ACTIONS, Updater, updateViewSchema } from "./lib/update";
+import { bbUpdatePorts } from "./lib/update-bb";
 
 export const PLUGIN_VERSION: string = pkg.version;
 export const TEAM_DIR = join(homedir(), ".bb", "plugins", "team");
@@ -206,7 +207,7 @@ export const rpcContract = defineRpcContract({
   requestAccess: { input: z.object({ handle: z.string(), messageId: z.number().int() }).strict(), output: message },
   /** The owner opens their agent for the team (from the access request in the channel). */
   openAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
-  update: { input: z.object({ action: z.enum(["check", "apply", "auto-on", "auto-off", "dismiss"]) }).strict(), output: z.object({ message: z.string(), update: updateViewSchema }) },
+  update: { input: z.object({ action: z.enum(UPDATE_ACTIONS) }).strict(), output: z.object({ message: z.string(), update: updateViewSchema }) },
 });
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -503,52 +504,19 @@ export default function teamPlugin(bb: BbPluginApi) {
       sending--;
     }
   };
-  const installJob = async (jobId: string): Promise<JobState> => {
-    const j = await bb.sdk.plugins.installJobs.get({ jobId });
-    if (j.state === "succeeded") return { state: "ok" };
-    if (j.state === "failed") return { state: "failed", error: j.error };
-    if (j.state === "cancelled") return { state: "failed", error: "установка отменена" };
-    return { state: "running" };
-  };
-  const gitJob = async (jobId: string): Promise<JobState> => {
-    const j = await bb.sdk.plugins.experimental_updateJobs.get({ jobId });
-    if (j.state === "failed") return { state: "failed", error: j.error };
-    if (j.state !== "completed") return { state: "running" };
-    if (j.result.outcome === "updated") return { state: "ok" };
-    return { state: "failed", error: j.result.outcome === "rolled-back" ? `bb откатил обновление${j.result.detail ? `: ${j.result.detail}` : ""}` : "bb не нашёл, что обновлять" };
-  };
-  const untar = (bytes: Uint8Array, dir: string) =>
-    new Promise<void>((ok, fail) => {
-      const file = join(dir, "plugin.tar.gz");
-      writeFileSync(file, bytes);
-      execFile("tar", ["-xzf", file, "-C", dir], { timeout: 120_000 }, (error, _out, stderr) => {
-        rmSync(file, { force: true });
-        if (error) fail(new Error(`не распаковался архив: ${(stderr || error.message).trim().slice(0, 300)}`));
-        else ok();
-      });
-    });
   const updater = new Updater({
+    ...bbUpdatePorts(bb),
     installed: PLUGIN_VERSION,
     packageName: pkg.name,
     managedRoot: MANAGED_DIR,
     home: homedir(),
     kv: bb.storage.kv,
-    source: async () => (await bb.sdk.plugins.getSource({ pluginId: bb.pluginId })).requested,
     recommended: () => snap.server?.pluginVersion,
-    gitCheck: async () => {
-      const e = (await bb.sdk.plugins.checkUpdates({ pluginId: bb.pluginId })).find((x) => x.id === bb.pluginId);
-      return e?.outcome === "update-available" && e.candidate ? { version: e.candidate.version, label: e.candidate.label } : null;
-    },
-    gitUpdate: async (expected) => ({ jobId: (await bb.sdk.plugins.experimental_startUpdate({ pluginId: bb.pluginId, expectedVersion: expected })).id }),
-    gitJob,
     download: () => {
       if (!client) throw new Error("нет подключения к комнате");
       return client.pluginArchive();
     },
-    extract: untar,
-    install: async (source) => ({ jobId: (await bb.sdk.plugins.startInstall({ source })).id }),
-    installJob,
-    busy: () => (sending ? "отправляется сообщение" : runs.busy()),
+    busy: () => (sending ? "sending" : runs.busy()),
     changed,
     log,
   });

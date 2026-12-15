@@ -493,7 +493,7 @@ describe("self-update waits", () => {
     const inv = await call("@kot-dev посмотри");
     await runs.take(inv);
     const t = runs.run(inv.id)!.thread_id!;
-    expect(runs.busy()).toBe("агент работает над вызовом");
+    expect(runs.busy()).toBe("running");
     bbFake.threads.get(t)!.pending = 1;
     await runs.check(t);
     expect(runs.busy()).toBeNull();
