@@ -108,7 +108,9 @@ describe("plugin archive", () => {
     const list = execFileSync("tar", ["-tzf", file]).toString().split("\n");
     expect(list).toContain("plugin/server.ts");
     expect(list).toContain("plugin/guard/guard.cjs");
-    expect(list.some((f) => f.includes("node_modules") || f.endsWith(".env"))).toBe(false);
+    // production dependencies ship in the archive (bb does not install them for a path install); dev ones and secrets do not
+    expect(list).toContain("plugin/node_modules/zod/package.json");
+    expect(list.some((f) => f.includes("node_modules/typescript") || f.includes("node_modules/@get-bb") || f.endsWith(".env"))).toBe(false);
   });
 });
 

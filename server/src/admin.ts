@@ -40,7 +40,7 @@ const printToken = (name: string, token: string) => {
   else console.log(`member ${name}\nTEAM_URL=${publicUrl}\nTEAM_TOKEN=${token}\n(shown once; pass it to the person privately)`);
 };
 
-/** What the person pastes into their terminal: the plugin comes from this server, no GitHub access needed. */
+/** What the person pastes into their terminal: the plugin is installed from the public git repo (bb installs its dependencies itself). */
 const invitation = (name: string, token: string) =>
   [
     `===== ${name}: переслать только этому человеку, токен личный =====`,
@@ -48,7 +48,7 @@ const invitation = (name: string, token: string) =>
     "",
     `mkdir -p ~/.bb/plugins/team && (umask 077; printf 'TEAM_URL=%s\\nTEAM_TOKEN=%s\\n' '${publicUrl}' '${token}' > ~/.bb/plugins/team/team.env)`,
     "",
-    '. ~/.bb/plugins/team/team.env && mkdir -p ~/.bb/team-plugin && curl -fsS -H "Authorization: Bearer $TEAM_TOKEN" "$TEAM_URL/api/plugin.tar.gz" | tar -xzf - -C ~/.bb/team-plugin && bb plugin install ~/.bb/team-plugin/plugin --yes',
+    'bb plugin install git:https://github.com/sstark21/bb-team.git@main --subdirectory plugin --yes',
     "",
     "bb team status",
     "",
