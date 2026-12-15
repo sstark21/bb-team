@@ -208,7 +208,7 @@ function PrDialog({ id, rpc, onClose }: { id: string; rpc: Rpc; onClose: () => v
             </div>
             <pre className="whitespace-pre-wrap rounded-md bg-muted/50 p-2 text-xs">{p.stat}</pre>
             <pre className="min-h-0 flex-1 overflow-auto rounded-md border border-border p-2 font-mono text-[11px] leading-snug">{p.patch}</pre>
-            {p.binary.length ? <div className="text-xs">Бинарные файлы (содержимое выше не показано): {p.binary.join(", ")}</div> : null}
+            {p.binary.length ? <div className="text-xs text-destructive">В патче бинарные файлы ({p.binary.slice(0, 5).join(", ")}): их содержимого не видно, поэтому PR из такого патча не делается.</div> : null}
             {p.truncated ? <div className="text-xs text-destructive">Патч больше 200 КБ: прочитать его целиком здесь нельзя, поэтому PR из него не делается. Примите правки вручную: git -C &lt;копия&gt; diff HEAD.</div> : null}
             {p.blocked.length ? <div className="text-xs text-destructive">В патче скрытые или служебные файлы ({p.blocked.slice(0, 5).join(", ")}): такой патч в PR не уходит.</div> : null}
             <label className="block space-y-1 text-xs">
@@ -220,7 +220,7 @@ function PrDialog({ id, rpc, onClose }: { id: string; rpc: Rpc; onClose: () => v
               <button type="button" className={btn} onClick={onClose}>
                 Отмена
               </button>
-              <button type="button" className={btnPrimary} disabled={busy || !title.trim() || p.truncated || p.blocked.length > 0} onClick={() => void create()}>
+              <button type="button" className={btnPrimary} disabled={busy || !title.trim() || p.truncated || p.blocked.length > 0 || p.binary.length > 0} onClick={() => void create()}>
                 {busy ? "Создаю…" : "Подтвердить и создать PR"}
               </button>
             </div>

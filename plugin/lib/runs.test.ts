@@ -215,7 +215,7 @@ function makeRuns(opts: { roomPort?: RoomPort; now?: () => number; seat?: string
       attach: (_k, id, name) => `.team-attachments/${id}-${name}`,
       armed: () => guardArmed,
       diff: async () => ({ stat: "", shown: "", truncated: false, hash: "", empty: true, base: "main", baseSha: "", blocked: [], binary: [] }),
-      settle: async () => {},
+      settle: async () => true,
       publish: async () => ({ base: "main" }),
     },
     me: () => kot.member,

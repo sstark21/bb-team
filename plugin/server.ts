@@ -1247,10 +1247,15 @@ export default function teamPlugin(bb: BbPluginApi) {
           throw new Error(`ветка ${branch} запушена в ${t.repo}, но PR не создан: ${errText(e)}. Создайте его вручную: ${compareUrl(t.repo, base, branch)}`);
         }
         runs.savePr(invocationId, url);
-        await guests.settle(t.key);
-        changed();
-        // the thread sees where the patch went; best effort
+        // the thread sees where the patch went, whatever happens to the copy; best effort
         void client?.post({ channel: t.channelId, root_id: t.rootId, text: prPostText(t.agent, url) }).then((r) => upsertMessage(r.message)).catch(() => {});
+        try {
+          // only a quiet copy that still holds exactly the published patch is reset
+          if (!(await guests.settle(t.key, hash, () => !runs.openIn(t.key)))) log("warn", `PR ${url}: the copy changed since the preview, left as it is`);
+        } catch (e) {
+          log("warn", `PR ${url}: the copy was not reset: ${errText(e)}`);
+        }
+        changed();
         return { url };
       } catch (e) {
         throw refuse("invalid", scrubSecrets(errText(e)));

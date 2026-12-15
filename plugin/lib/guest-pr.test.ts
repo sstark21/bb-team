@@ -85,7 +85,7 @@ describe("guest patch to PR", () => {
     expect((await guests().diff("c1")).empty).toBe(false);
     expect(git(copy, "diff", "--cached", "--name-only")).toBe("");
     expect(git(copy, "diff", "HEAD")).toContain("+two");
-    await guests().settle("c1");
+    await guests().settle("c1", p.hash, () => true);
     expect((await guests().diff("c1")).empty).toBe(true);
   });
 
@@ -126,6 +126,35 @@ describe("guest patch to PR", () => {
     writeFileSync(join(c2, "b.txt"), "b\n");
     const p = await guests().diff("c2");
     await expect(guests().publish("c2", { hash: p.hash, branch: "team/ahead", message: "m", remote, source, author })).rejects.toThrow("origin/main");
+  });
+
+  test("a file git takes for binary is not published, and a renamed hidden file is still seen", async () => {
+    writeFileSync(join(copy, "run.js"), Buffer.from([99, 0, 1, 2]));
+    let p = await guests().diff("c1");
+    expect(p.binary).toEqual(["run.js"]);
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/bin", message: "m", remote, source, author })).rejects.toThrow("бинарные");
+    rmSync(join(copy, "run.js"));
+    // a tracked hidden file moved to a plain name: the old name is in the list too
+    writeFileSync(join(source, ".hidden"), "h\n");
+    git(source, "add", "-A");
+    git(source, "commit", "-qm", "hidden");
+    git(source, "push", "-q", "origin", "main");
+    const c3 = await guests().prepare("c3", source);
+    execFileSync("git", ["-C", c3, "mv", ".hidden", "plain.txt"]);
+    p = await guests().diff("c3");
+    expect(p.blocked).toContain(".hidden");
+  });
+
+  test("settle leaves a copy alone that is busy or changed after the publish", async () => {
+    writeFileSync(join(copy, "s.txt"), "s\n");
+    const p = await guests().diff("c1");
+    expect(await guests().settle("c1", p.hash, () => false)).toBe(false);
+    writeFileSync(join(copy, "s2.txt"), "later\n");
+    expect(await guests().settle("c1", p.hash, () => true)).toBe(false);
+    expect(readFileSync(join(copy, "s2.txt"), "utf8")).toBe("later\n");
+    const q = await guests().diff("c1");
+    expect(await guests().settle("c1", q.hash, () => true)).toBe(true);
+    expect((await guests().diff("c1")).empty).toBe(true);
   });
 
   test("the copy's own index is not touched by the preview", async () => {

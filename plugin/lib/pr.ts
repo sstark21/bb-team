@@ -54,7 +54,7 @@ async function gh(args: string[], cwd: string): Promise<string> {
 /** Before anything is pushed: gh is there and logged in. */
 export async function ghReady(cwd: string): Promise<void> {
   try {
-    await gh(["auth", "status"], cwd);
+    await gh(["auth", "status", "--hostname", "github.com"], cwd);
   } catch (e) {
     throw new Error(`gh не готов (${(e as Error).message.split("\n")[0]}): выполните gh auth login`);
   }

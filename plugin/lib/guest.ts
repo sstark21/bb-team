@@ -39,8 +39,11 @@ export type GuestCopies = {
    * preview, the patch was not fully shown, or the copy's base is not on the owner's origin.
    */
   publish(key: string, o: PublishInput): Promise<{ base: string }>;
-  /** After the PR exists: put the copy back to the commit it started from, clean. */
-  settle(key: string): Promise<void>;
+  /**
+   * After the PR exists: put the copy back to the commit it started from, clean. Only while `idle()` and
+   * the copy still holds exactly the published tree; otherwise it is left alone and false is returned.
+   */
+  settle(key: string, hash: string, idle: () => boolean): Promise<boolean>;
 };
 
 export type GuestPatch = {
@@ -169,11 +172,11 @@ export function guestCopies(root: string, guardSource: () => string): GuestCopie
       const baseSha = (await g("rev-parse", "HEAD")).trim();
       const base = (await g("symbolic-ref", "--short", "HEAD").catch(() => "")).trim();
       const empty = tree === (await g("rev-parse", "HEAD^{tree}")).trim();
-      const out = empty ? "" : await g("diff", "--cached", "--no-ext-diff", "--no-textconv", "HEAD");
-      const names = (await g("diff", "--cached", "--name-only", "-z", "HEAD")).split("\0").filter(Boolean);
-      const binary = (await g("diff", "--cached", "--numstat", "HEAD")).split("\n").filter((l) => l.startsWith("-\t-\t")).map((l) => l.slice(4));
+      const out = empty ? "" : await g("diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD");
+      const names = (await g("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD")).split("\0").filter(Boolean);
+      const binary = (await g("diff", "--cached", "--no-renames", "--numstat", "HEAD")).split("\n").filter((l) => l.startsWith("-\t-\t")).map((l) => l.slice(4));
       return {
-        stat: empty ? "" : (await g("diff", "--cached", "--stat", "--no-ext-diff", "HEAD")).trim(),
+        stat: empty ? "" : (await g("diff", "--cached", "--no-renames", "--stat", "--no-ext-diff", "HEAD")).trim(),
         shown: out.slice(0, MAX_SHOWN),
         truncated: out.length > MAX_SHOWN,
         hash: tree,
@@ -228,6 +231,7 @@ export function guestCopies(root: string, guardSource: () => string): GuestCopie
         if (p.empty) throw new Error("в копии нет изменений");
         if (p.hash !== o.hash) throw new Error("патч изменился после того, как вы его просмотрели: откройте diff заново");
         if (p.truncated) throw new Error("патч слишком большой, чтобы просмотреть целиком: PR из него не делается");
+        if (p.binary.length) throw new Error(`в патче бинарные файлы (${p.binary.slice(0, 5).join(", ")}): их содержимого не видно, PR из такого патча не делается`);
         if (p.blocked.length) throw new Error(`в патче скрытые или служебные файлы (${p.blocked.slice(0, 5).join(", ")}): PR из такого патча не делается`);
         if (!p.base) throw new Error("копия не на ветке: нечего брать за основу PR");
         if (!/^[A-Za-z0-9._\/-]+$/.test(o.branch) || o.branch.startsWith("-")) throw new Error("недопустимое имя ветки");
@@ -253,11 +257,13 @@ export function guestCopies(root: string, guardSource: () => string): GuestCopie
         }
         return { base: p.base };
       }),
-    settle: (key) =>
+    settle: (key, hash, idle) =>
       locked(key, async () => {
+        if (!idle() || (await patchOf(key)).hash !== hash) return false;
         const dir = copy(key);
         await git(dir, "reset", "-q", "--hard", "HEAD");
         await git(dir, "clean", "-fdq", "-e", ".team-attachments");
+        return true;
       }),
     attach(key, fileId, name, bytes) {
       // The id prefix keeps a colleague's CLAUDE.md or AGENTS.md from being loaded as instructions,
