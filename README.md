@@ -107,7 +107,7 @@
 
 ```sh
 cd plugin && bun install && bun test lib && npx tsc --noEmit && bb plugin build .   # плагин (и протокол)
-cd server && bun install && bun test test && npx tsc --noEmit                        # сервер
+cd plugin && bun install && cd ../server && bun install && bun test test && npx tsc --noEmit                        # сервер: тестам нужен zod из plugin/node_modules
 TEAM_DATA_DIR=./data PORT=8790 bun server/src/main.ts                                  # комната локально, из корня
 TEAM_DATA_DIR=./data bun server/src/admin.ts member add <имя> --env
 ```

@@ -32,6 +32,9 @@ field() {
 }
 valid_stats() { [[ "$1" =~ ^instance=[0-9a-f]+\ last_event_id=[0-9]+\ messages=[0-9]+\ members=[0-9]+$ ]]; }
 
+# The server tests import plugin/lib/protocol.ts, which needs zod from plugin/node_modules.
+(cd "$ROOT/plugin" && bun install --frozen-lockfile >/dev/null)
+(cd "$ROOT/server" && bun install --frozen-lockfile >/dev/null)
 # Tests on separate lines: in `a && b` a failing `a` does not stop a set -e script.
 (cd "$ROOT/server" && bun test test >/dev/null)
 (cd "$ROOT/plugin" && bun test lib >/dev/null)
