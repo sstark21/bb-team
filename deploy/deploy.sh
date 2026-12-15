@@ -16,7 +16,16 @@ DEST="${TEAM_DIR:-/srv/bb-team}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WAIT="${TEAM_DEPLOY_WAIT:-90}" # seconds for the new container to become healthy
 IMAGE=bb-team/room
-SSH=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o BatchMode=yes)
+# One persistent connection (ControlMaster) shared by every ssh and rsync below, so sshd refusing
+# new connections for a while (GH-15) is met once, not at every step. If the master dies, the next
+# call opens a new connection (ControlMaster=auto) and can be refused again; the retries cover that.
+# Short socket dir without spaces: unix socket paths are limited to ~100 bytes, and ssh options
+# do not survive a space in the path.
+CTL_DIR="$(mktemp -d /tmp/bbd.XXXXXX)"
+trap 'ssh -o ControlPath="$CTL_DIR/c" -O exit x >/dev/null 2>&1 || true; rm -rf "$CTL_DIR"' EXIT
+SSH=(ssh -o ConnectTimeout=10 -o ConnectionAttempts=10 -o ServerAliveInterval=15 -o BatchMode=yes
+  -o ControlMaster=auto -o ControlPath="$CTL_DIR/c" -o ControlPersist=10m)
+SSH_RETRIES="${TEAM_SSH_RETRIES:-6}" # extra tries on ssh exit 255 (no connection, or the connection dropped)
 IN="cd '$DEST/deploy' &&"
 COMPOSE="docker compose --env-file .env"
 # admin commands from the image just built, in a one-off container with the same mounts
@@ -24,7 +33,24 @@ ADMIN_NEW="$COMPOSE run --rm --no-deps -T team bun server/src/admin.ts"
 ADMIN_LIVE="$COMPOSE exec -T team bun server/src/admin.ts"
 
 die() { echo "deploy: $*" >&2; exit 1; }
-remote() { "${SSH[@]}" "$HOST" "$1"; }
+# ssh exits 255 when it cannot connect, and also when the connection drops mid-command (then the
+# command may have run and may still be running). remote() retries it, so use it only for steps
+# that are safe to repeat; remote_once for the rest. Other exit codes are the command's own.
+remote() {
+  local n=0 rc=0
+  while :; do
+    "${SSH[@]}" "$HOST" "$1" && return 0 || rc=$?
+    [ "$rc" = 255 ] && [ "$n" -lt "$SSH_RETRIES" ] || return "$rc"
+    n=$((n + 1))
+    echo "deploy: ssh to $HOST failed, retry $n/$SSH_RETRIES in $((n * 5))s" >&2
+    sleep $((n * 5))
+  done
+}
+# Open the shared connection, or check it is still open. Runs nothing on the host: safe to repeat.
+connect() { remote true; }
+# For steps that must not run twice: connect with retries, then run once. Exit 255 here means the
+# connection dropped mid-command, and the command may have run.
+remote_once() { connect || return $?; "${SSH[@]}" "$HOST" "$1"; }
 # value of an exact key in "instance=… last_event_id=… messages=… members=…"
 field() {
   local kv
@@ -49,10 +75,12 @@ fi
 
 # 2. Code and the new image. The running container keeps its old image until step 4.
 remote "mkdir -p '$DEST/data' '$DEST/backups' && chown -R 1000:1000 '$DEST/data' '$DEST/backups'"
+connect || die "cannot reach $HOST. Nothing changed."
 rsync -az --delete -e "${SSH[*]}" \
   --exclude 'node_modules' --exclude 'dist' --exclude 'data/' --exclude '.env' \
   --exclude 'tunnel/*.json' --exclude 'tunnel/config.yml' --exclude 'tunnel/cert.pem' \
   "$ROOT/server" "$ROOT/deploy" "$ROOT/.dockerignore" "$HOST:$DEST/"
+connect || die "cannot reach $HOST. Nothing changed."
 rsync -az --delete -e "${SSH[*]}" --exclude 'node_modules' --exclude 'dist' --exclude '.bb-plugin' "$ROOT/plugin" "$HOST:$DEST/"
 # :prev is the image the running container was started from, not :local: after a deploy that
 # stopped before step 4, :local is a build that never served the room.
@@ -65,7 +93,7 @@ predeploy=""
 if [ "$has_db" = yes ]; then
   before="$(remote "$IN timeout 120 $ADMIN_NEW stats")" || die "could not read the room before the deploy (exit $?). Not deploying; the running container is untouched."
   valid_stats "$before" || die "unexpected stats before the deploy: '$before'. Not deploying; the running container is untouched."
-  predeploy="$(remote "$IN timeout 300 $ADMIN_NEW backup --predeploy" | head -1)" || die "the copy before the deploy failed. Not deploying; the running container is untouched."
+  predeploy="$(remote_once "$IN timeout 300 $ADMIN_NEW backup --predeploy" | head -1)" || die "the copy before the deploy failed. Not deploying; the running container is untouched."
   [[ "$predeploy" == /backups/predeploy-*.sqlite ]] || die "unexpected predeploy copy '$predeploy'. Not deploying; the running container is untouched."
   predeploy="$DEST/backups/${predeploy#/backups/}"
   echo "deploy: before: $before"
@@ -87,10 +115,11 @@ fail_after() {
 }
 
 # 4. Replace the container and wait for its health check.
-remote "$IN $COMPOSE up -d --no-build" || fail_after "docker compose up failed."
+remote_once "$IN $COMPOSE up -d --no-build" || fail_after "docker compose up failed."
 health=""
-for _ in $(seq 1 $((WAIT / 3))); do
-  health="$(remote "$IN docker inspect -f '{{.State.Health.Status}}' \$($COMPOSE ps -q team) 2>/dev/null" || true)"
+deadline=$((SECONDS + WAIT))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  health="$(SSH_RETRIES=0 remote "$IN docker inspect -f '{{.State.Health.Status}}' \$($COMPOSE ps -q team) 2>/dev/null" || true)"
   [ "$health" = healthy ] && break
   sleep 3
 done
