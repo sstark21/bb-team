@@ -7,7 +7,7 @@ import type { PageCardData, PageInvocation, PageMessage, PageTask } from "../ser
 import { AssignButton, TaskChip } from "./tasks";
 import { IssueDialog, LinkCards } from "./cards";
 import { dayLabel, nameHue, seriesPositions, type Position } from "../lib/bubbles";
-import { invocationText, plural, sizeText, time, type FileMeta, type Rpc } from "./common";
+import { btnPrimary, invocationText, plural, sizeText, time, type FileMeta, type Rpc } from "./common";
 
 const fileCache = new Map<string, Promise<{ name: string; mime: string; dataBase64: string }>>();
 function fetchFile(rpc: Rpc, id: string) {
@@ -145,6 +145,43 @@ function CancelButton({ id, rpc }: { id: string; rpc: Rpc }) {
 }
 
 
+/** The way out of «агент закрыт»: ask the owner (a colleague) or open the agent (the owner). */
+function AccessActions({ a, rpc }: { a: NonNullable<PageMessage["access"]>; rpc: Rpc }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const run = async (call: () => Promise<{ message: string }>) => {
+    setBusy(true);
+    try {
+      setNote((await call()).message);
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (a.open) {
+    return <div className="mt-1 text-xs text-muted-foreground">✓ @{a.agent} открыт для команды{a.state === "closed" && a.requester_is_me ? ": напишите ему ещё раз" : ""}</div>;
+  }
+  const mayAsk = a.state === "closed" && !a.owner_is_me;
+  const mayOpen = a.owner_is_me;
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+      {mayAsk ? (
+        <button type="button" disabled={busy} className={btnPrimary} onClick={() => void run(() => rpc.call("requestAccess", { handle: a.agent }))}>
+          Попросить доступ
+        </button>
+      ) : null}
+      {mayOpen ? (
+        <button type="button" disabled={busy} className={btnPrimary} onClick={() => void run(() => rpc.call("openAgent", { handle: a.agent }))}>
+          Открыть для команды
+        </button>
+      ) : null}
+      {!mayAsk && !mayOpen ? <span className="text-muted-foreground">ждёт решения @{a.owner}</span> : null}
+      {note ? <span className="text-muted-foreground">{note}</span> : null}
+    </div>
+  );
+}
+
 const SOLO: Position = { first: true, last: true, newDay: false };
 
 /** Corners: the tail (a small corner) sits on the author's side of the last bubble of a series; inside a series the author's side is only slightly rounded. */
@@ -206,6 +243,7 @@ export function MessageView({
           ) : null}
           {issue ? <IssueDialog rpc={rpc} messageId={m.id} onClose={() => setIssue(false)} /> : null}
           {m.text ? <Markdown content={m.text} className="text-sm [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto" /> : null}
+          {m.access ? <AccessActions a={m.access} rpc={rpc} /> : null}
           <div className="flex min-w-0 flex-col gap-1 empty:hidden">
             <LinkCards refs={m.refs} cards={cards} />
           </div>

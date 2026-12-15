@@ -547,6 +547,20 @@ describe("delivery", () => {
 });
 
 describe("intake", () => {
+  test("the owner's bb was closed: the colleague's call waits queued, then the started bb takes it, runs it and answers", async () => {
+    const inv = await call("@kot-dev сделай, пока тебя нет"); // no Runs exist: the owner's bb is down
+    expect(status(inv.id)).toBe("queued");
+    expect(room.thread(inv.root_id)).toHaveLength(1);
+    // the bb starts: no live event is needed, the room's pending list is enough
+    const runs = makeRuns();
+    for (const p of (await kotClient.pending()).invocations as Invocation[]) await runs.take(p);
+    expect(runs.run(inv.id)!.status).toBe("running");
+    expect(status(inv.id)).toBe("running");
+    await answer(runs, runs.run(inv.id)!.thread_id!, "готово");
+    expect(finals(inv.root_id).map((m) => m.text)).toEqual(["готово"]);
+    expect(status(inv.id)).toBe("done");
+  });
+
   test("a network error while claiming leaves the call queued; it runs on the next try", async () => {
     let fail = 1;
     const runs = makeRuns({ roomPort: port({ claim: (id, seat) => (fail-- > 0 ? Promise.reject(new TypeError("fetch failed")) : kotClient.claim(id, seat)) }) });

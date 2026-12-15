@@ -88,7 +88,17 @@ const localAgentSchema = z.object({
   extra_project_ids: z.array(z.string()),
 });
 /** Keys of the GitHub and Linear refs in the text (cards come separately, keyed the same way). */
-export const pageMessageSchema = messageSchema.extend({ author: z.string(), reply_count: z.number(), last_reply_at: z.number().nullable(), refs: z.array(z.string()) });
+export const pageAccessSchema = z.object({
+  agent: z.string(),
+  state: z.enum(["closed", "request"]),
+  requester: z.string(),
+  requester_is_me: z.boolean(),
+  owner: z.string(),
+  owner_is_me: z.boolean(),
+  /** The agent answers everyone now (the owner opened it, or it was never closed). */
+  open: z.boolean(),
+});
+export const pageMessageSchema = messageSchema.extend({ author: z.string(), reply_count: z.number(), last_reply_at: z.number().nullable(), refs: z.array(z.string()), access: pageAccessSchema.nullable().optional() });
 export const pageCardSchema = z.object({
   key: z.string(),
   kind: z.enum(["pr", "issue", "commit", "linear"]),
@@ -165,7 +175,7 @@ export const rpcContract = defineRpcContract({
   },
   post: {
     input: z.object({ channel: z.string(), text: z.string().max(20_000), rootId: z.number().int().nullable().optional(), files: z.array(fileIn).max(10).optional() }).strict(),
-    output: z.object({ messageId: z.number(), skipped: z.array(z.object({ handle: z.string(), reason: z.string() })), invoked: z.array(z.string()), retryable: z.boolean().optional(), error: z.string().optional() }),
+    output: z.object({ messageId: z.number(), skipped: z.array(z.object({ handle: z.string(), reason: z.string(), code: z.enum(["closed"]).optional() })), invoked: z.array(z.string()), retryable: z.boolean().optional(), error: z.string().optional() }),
   },
   markRead: { input: z.object({ channel: z.string() }).strict(), output: z.object({ ok: z.boolean() }) },
   file: { input: z.object({ id: z.string() }).strict(), output: z.object({ name: z.string(), mime: z.string(), dataBase64: z.string() }) },
@@ -187,6 +197,10 @@ export const rpcContract = defineRpcContract({
   removeAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
   reconnect: { input: z.object({}).strict(), output: message },
   cancel: { input: z.object({ invocationId: z.string() }).strict(), output: message },
+  /** A colleague asks the owner of a closed agent to open it. */
+  requestAccess: { input: z.object({ handle: z.string(), channel: z.string().optional() }).strict(), output: message },
+  /** The owner opens their agent for the team (from the access request in the channel). */
+  openAgent: { input: z.object({ handle: z.string() }).strict(), output: message },
 });
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -783,12 +797,29 @@ export default function teamPlugin(bb: BbPluginApi) {
 
   // ---------------------------------------------------------------- page RPC
 
+  /** An access notice of the room («агент закрыт», «просит открыть»): who is who, and whether the agent is open now. */
+  const pageAccess = (m: Message): PageMessage["access"] => {
+    const a = m.author_kind === "app" && m.author_id === "team" ? m.meta?.access : undefined;
+    if (!a) return null;
+    const agent = snap.agents.find((x) => x.handle === a.agent && !x.removed_at);
+    if (!agent) return null;
+    return {
+      agent: a.agent,
+      state: a.state,
+      requester: memberById(a.requester_id)?.name ?? "?",
+      requester_is_me: a.requester_id === snap.me?.id,
+      owner: memberById(agent.owner_id)?.name ?? "?",
+      owner_is_me: agent.owner_id === snap.me?.id,
+      open: agent.policy === "all",
+    };
+  };
   const pageMessage = (m: Message, replies?: { n: number; last: number | null }, keys = linearKeys()): PageMessage => ({
     ...m,
     author: authorOf(m),
     reply_count: replies?.n ?? 0,
     last_reply_at: replies?.last ?? null,
     refs: refsOf(m, keys).map((r) => r.key),
+    access: pageAccess(m),
   });
   const pageInvocation = (i: Invocation): PageInvocation => ({
     id: i.id,
@@ -1073,6 +1104,26 @@ export default function teamPlugin(bb: BbPluginApi) {
       db.prepare(`DELETE FROM local_agents WHERE handle = ?`).run(handle);
       changed();
       return { message: `@${handle} удалён` };
+    },
+    requestAccess: async ({ handle, channel }) => {
+      const c = needClient();
+      try {
+        const r = await c.requestAccess(handle, channel);
+        if (r.already_open) return { message: `@${handle} уже открыт для команды: напишите ему ещё раз` };
+        if (r.duplicate) return { message: "Просьба уже отправлена хозяину (повтор не чаще раза в час)" };
+        return { message: "Просьба отправлена: хозяин увидит её в канале" };
+      } catch (e) {
+        throw asRefusal(e);
+      }
+    },
+    openAgent: async ({ handle }) => {
+      const c = needClient();
+      try {
+        await c.updateAgent(handle, { policy: "all" });
+        return { message: `@${handle} открыт для команды` };
+      } catch (e) {
+        throw asRefusal(e);
+      }
     },
     cancel: async ({ invocationId }) => {
       const c = needClient();

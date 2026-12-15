@@ -162,7 +162,7 @@ const MAX_CONTEXT_MESSAGES = 40;
 const MAX_MESSAGE_CHARS = 4000;
 
 /** Names of integrations that post into channels. */
-export const APP_NAMES: Record<string, string> = { linear: "Linear" };
+export const APP_NAMES: Record<string, string> = { linear: "Linear", team: "Команда" };
 
 export function authorName(m: Pick<Message, "author_kind" | "author_id">, dir: Directory): string {
   if (m.author_kind === "app") return APP_NAMES[m.author_id] ?? m.author_id;

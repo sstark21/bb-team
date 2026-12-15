@@ -275,6 +275,10 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       const b = await body();
       return json({ agent: room.addAgent(me, String(b.handle ?? ""), String(b.title ?? "")) }, 201);
     }
+    if (m === "POST" && (mm = p.match(/^\/api\/agents\/([a-z0-9_.-]+)\/access-request$/))) {
+      const b = await body();
+      return json(room.requestAgentAccess(me, mm[1]!, typeof b.channel === "string" ? b.channel : "general"));
+    }
     if ((mm = p.match(/^\/api\/agents\/([a-z0-9_.-]+)$/))) {
       if (m === "PATCH") {
         const b = await body();

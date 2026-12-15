@@ -88,8 +88,9 @@ export function Composer({ rpc, channel, rootId, mentionables, disabled, placeho
       }
       setText("");
       setFiles([]);
-      const parts = [...(r.invoked.length ? [`вызваны: ${r.invoked.map((h) => `@${h}`).join(", ")}`] : []), ...r.skipped.map((s) => `@${s.handle} не вызван: ${s.reason}`)];
-      if (parts.length) setNote({ text: parts.join(" · "), bad: r.skipped.length > 0 });
+      const parts = [...(r.invoked.length ? [`вызваны: ${r.invoked.map((h) => `@${h}`).join(", ")}`] : []), ...r.skipped.map((s) => (s.code === "closed" ? `@${s.handle} закрыт хозяином: кнопка «Попросить доступ» в ленте` : `@${s.handle} не вызван: ${s.reason}`))];
+      // a closed agent is not an error: the feed offers the way out (ask the owner)
+      if (parts.length) setNote({ text: parts.join(" · "), bad: r.skipped.some((s) => s.code !== "closed") });
     } catch (e) {
       setNote({ text: errText(e), bad: true });
     } finally {

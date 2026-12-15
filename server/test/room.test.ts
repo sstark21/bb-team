@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backupDue, runBackup } from "../src/backup";
+import { DEFAULT_AGENT_POLICY } from "../../plugin/lib/protocol";
 import { GUEST_CALLS_PER_HOUR, MAX_CHAIN_DEPTH, OWNER_CALLS_PER_HOUR, parseMentions, Room, RoomError } from "../src/room";
 
 let dir: string;
@@ -148,13 +149,81 @@ describe("invocations", () => {
     expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev loop" }).skipped[0]!.reason).toContain("лимит 60");
   });
 
-  test("a new agent answers only its owner until the owner opens it", () => {
+  test("an agent the owner closed answers only the owner until they open it", () => {
     const kot = room.addMember("kot");
     const vasya = room.addMember("vasya");
-    expect(room.addAgent(kot.member, "kot-dev").policy).toBe("owner");
+    room.addAgent(kot.member, "kot-dev");
+    expect(room.updateAgent(kot.member, "kot-dev", { policy: "owner" }).policy).toBe("owner"); // the owner closes it
     room.setChannelAgent(kot.member, "general", "kot-dev", true);
-    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).skipped[0]!.reason).toContain("только хозяину");
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).skipped[0]!.reason).toContain("закрыт хозяином");
     expect(room.postMessage(kot.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(1);
+  });
+
+  test("a closed agent: the colleague gets a notice where they wrote, once, and a way to ask", () => {
+    const kot = room.addMember("kot");
+    const vasya = room.addMember("vasya");
+    room.addAgent(kot.member, "kot-dev");
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    room.setChannelAgent(kot.member, "general", "kot-dev", true);
+    const first = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" });
+    expect(first.skipped[0]).toMatchObject({ handle: "kot-dev", code: "closed" });
+    const notices = () => room.messages("general", { withReplies: true }).filter((m) => m.author_kind === "app" && m.author_id === "team");
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.meta?.access).toEqual({ agent: "kot-dev", state: "closed", requester_id: vasya.member.id });
+    expect(notices()[0]!.mentions).toEqual([]);
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev again" });
+    expect(notices()).toHaveLength(1); // not a notice per attempt
+    // in a thread the notice sits in that thread
+    room.postMessage(vasya.member, { channel: "general", text: "@kot-dev in thread", root_id: first.message.id });
+    expect(notices().map((m) => m.root_id)).toEqual([null, first.message.id]);
+    // the owner's own call and an agent-to-agent refusal leave no notice
+    room.postMessage(kot.member, { channel: "general", text: "@kot-dev mine" });
+    expect(notices()).toHaveLength(2);
+  });
+
+  test("asking for access: a channel message that names the owner, once per hour; no invocation is created", () => {
+    const kot = room.addMember("kot");
+    const vasya = room.addMember("vasya");
+    room.addAgent(kot.member, "kot-dev");
+    room.updateAgent(kot.member, "kot-dev", { policy: "owner" });
+    room.setChannelAgent(kot.member, "general", "kot-dev", true);
+    const r = room.requestAgentAccess(vasya.member, "kot-dev");
+    expect(r.message).toMatchObject({ author_kind: "app", author_id: "team", root_id: null, mentions: ["kot"] });
+    expect(r.message!.text).toContain("@kot");
+    expect(r.message!.meta?.access).toEqual({ agent: "kot-dev", state: "request", requester_id: vasya.member.id });
+    expect(room.pendingFor(kot.member)).toHaveLength(0);
+    expect(room.requestAgentAccess(vasya.member, "kot-dev")).toMatchObject({ message: null, duplicate: true });
+    room.now = () => Date.now() + 2 * 3600_000;
+    expect(room.requestAgentAccess(vasya.member, "kot-dev").message).not.toBeNull();
+    expect(() => room.requestAgentAccess(kot.member, "kot-dev")).toThrow("ваш агент");
+    expect(() => room.requestAgentAccess(vasya.member, "nobody")).toThrow(RoomError);
+    // the owner opens it: the colleague's call now goes through, an ask for an open agent is a no-op
+    room.updateAgent(kot.member, "kot-dev", { policy: "all" });
+    expect(room.requestAgentAccess(vasya.member, "kot-dev")).toMatchObject({ message: null, already_open: true });
+    expect(room.postMessage(vasya.member, { channel: "general", text: "@kot-dev hi" }).invocations).toHaveLength(1);
+  });
+
+  test("the default policy of a new agent is the one constant", () => {
+    const kot = room.addMember("kot");
+    expect(room.addAgent(kot.member, "kot-new").policy).toBe(DEFAULT_AGENT_POLICY);
+  });
+
+  test("an open agent whose owner is offline: the call waits queued, is taken when the owner's bb comes back, then runs and answers", () => {
+    const { kot, vasya } = setup();
+    const inv = room.postMessage(vasya.member, { channel: "general", text: "@kot-dev сделай" }).invocations[0]!;
+    // nobody claims while the owner's bb is closed: it just stays queued, even a day later
+    room.now = () => Date.now() + 24 * 3600_000;
+    expect(room.invocation(inv.id)!.status).toBe("queued");
+    expect(room.pendingFor(kot.member).map((i) => i.id)).toEqual([inv.id]);
+    // the bb comes up and takes what it missed
+    expect(room.claimInvocation(kot.member, inv.id, "seat-1", "0.6.0").claimed).toBe(true);
+    expect(room.invocation(inv.id)!.status).toBe("delivered");
+    room.setInvocationStatus(kot.member, inv.id, "running");
+    expect(room.invocation(inv.id)!.status).toBe("running");
+    const ans = room.postMessage(kot.member, { channel: "general", text: "готово", as_agent: "kot-dev", invocation_id: inv.id, final: true });
+    room.setInvocationStatus(kot.member, inv.id, "done");
+    expect(room.invocation(inv.id)!.status).toBe("done");
+    expect(ans.message.root_id).toBe(inv.root_id);
   });
 
   test("a revoked owner's agent is not invoked", () => {

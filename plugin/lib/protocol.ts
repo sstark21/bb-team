@@ -9,6 +9,11 @@ export const MAX_TEXT = 20_000;
 export const MAX_CHAIN_DEPTH = 3;
 /** Names nobody may take: they read like broadcast mentions. */
 export const RESERVED_NAMES = ["all", "here", "channel", "everyone", "team"];
+/**
+ * Who may call a NEW agent. "owner": only its owner (colleagues must ask for access);
+ * "all": anyone in the channel. The owner can change it per agent. The one place to change the default.
+ */
+export const DEFAULT_AGENT_POLICY: "all" | "owner" = "all";
 
 export const memberSchema = z.object({ id: z.string(), name: z.string(), created_at: z.number(), revoked_at: z.number().nullable(), is_admin: z.number() });
 export const memberRowSchema = z.object({ id: z.string(), name: z.string(), revoked: z.boolean(), online: z.boolean() });
@@ -30,7 +35,13 @@ export const linearEventMetaSchema = z.object({
   title: z.string().nullable(),
   team: z.string().nullable(),
 });
-export const messageMetaSchema = z.object({ linear: linearEventMetaSchema.optional() }).passthrough();
+/**
+ * An access notice from the room itself (author app "team"):
+ * - closed: a colleague called an agent that answers only its owner (the notice sits where they wrote);
+ * - request: the colleague asked the owner to open the agent (a channel message that names the owner).
+ */
+export const accessMetaSchema = z.object({ agent: z.string(), state: z.enum(["closed", "request"]), requester_id: z.string() });
+export const messageMetaSchema = z.object({ linear: linearEventMetaSchema.optional(), access: accessMetaSchema.optional() }).passthrough();
 export const messageSchema = z.object({
   id: z.number(),
   channel_id: z.string(),
@@ -115,7 +126,8 @@ export type LinearRoute = z.infer<typeof linearRouteSchema>;
 export type SharedSource = z.infer<typeof sharedSourceSchema>;
 export type Integrations = z.infer<typeof integrationsSchema>;
 export type Author = { kind: "member" | "agent"; id: string };
-export type Skip = { handle: string; reason: string };
+/** `closed`: the agent is closed to the team by its owner (the caller may ask for access). */
+export type Skip = { handle: string; reason: string; code?: "closed" };
 
 /** Events in the room's log, one schema per type. Unknown types are skipped by clients. */
 export const roomEventSchema = z.discriminatedUnion("type", [
@@ -148,9 +160,11 @@ export type RoomState = z.infer<typeof roomStateSchema>;
 export const postResultSchema = z.object({
   message: messageSchema,
   invocations: z.array(invocationSchema),
-  skipped: z.array(z.object({ handle: z.string(), reason: z.string() })),
+  skipped: z.array(z.object({ handle: z.string(), reason: z.string(), code: z.enum(["closed"]).optional() })),
   duplicate: z.boolean().optional(),
 });
+export const accessRequestResultSchema = z.object({ message: messageSchema.nullable(), already_open: z.boolean(), duplicate: z.boolean() });
+export type AccessRequestResult = z.infer<typeof accessRequestResultSchema>;
 export type PostResult = z.infer<typeof postResultSchema>;
 export type PostInput = { channel: string; text: string; root_id?: number | null; file_ids?: string[]; as_agent?: string | null; invocation_id?: string | null; final?: boolean };
 
