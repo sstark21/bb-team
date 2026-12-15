@@ -3,8 +3,8 @@
 // load guard/guard.cjs. The guard and the "armed" markers live next to the
 // copies, outside what a guest may write.
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { promisify } from "node:util";
 import { noFileMentions } from "./agent";
@@ -13,7 +13,7 @@ const exec = promisify(execFile);
 // No hooks from the person's global core.hooksPath and no LFS downloads: the files come from a repository others write to.
 const GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
 const gitEnv = () => ({ ...process.env, GIT_LFS_SKIP_SMUDGE: "1" });
-const git = async (cwd: string, ...args: string[]) => (await exec("git", [...GIT_SAFE, "-C", cwd, ...args], { timeout: 300_000, maxBuffer: 64_000_000, env: gitEnv() })).stdout.trim();
+export const git = async (cwd: string, ...args: string[]) => (await exec("git", [...GIT_SAFE, "-C", cwd, ...args], { timeout: 300_000, maxBuffer: 64_000_000, env: gitEnv() })).stdout.trim();
 
 const MAX_FOUND = 20_000;
 
@@ -34,10 +34,13 @@ export type GuestCopies = {
   /** What the guest changed in the copy, as a patch against the commit the copy started from. */
   diff(key: string): Promise<GuestPatch>;
   /**
-   * Commit the patch on a new branch and push it to `remote`, then put the copy back on the branch it
-   * started from. Refuses when the copy changed since the owner saw `hash`.
+   * Push the patch the owner saw (`hash`) as one commit on a new remote branch. The copy itself is
+   * not touched: the commit is built in a temporary index. Refuses when the copy changed since the
+   * preview, the patch was not fully shown, or the copy's base is not on the owner's origin.
    */
   publish(key: string, o: PublishInput): Promise<{ base: string }>;
+  /** After the PR exists: put the copy back to the commit it started from, clean. */
+  settle(key: string): Promise<void>;
 };
 
 export type GuestPatch = {
@@ -45,19 +48,29 @@ export type GuestPatch = {
   stat: string;
   /** The patch for the owner to read, cut at MAX_SHOWN characters. */
   shown: string;
+  /** More than MAX_SHOWN characters: the owner cannot read it all, so it is not published. */
   truncated: boolean;
-  /** sha256 of the whole patch: the owner confirms exactly this. */
+  /** The tree git would commit: the owner confirms exactly this. */
   hash: string;
   empty: boolean;
   /** The branch the copy started from (the PR's base). */
   base: string;
+  /** Commit the copy started from. */
+  baseSha: string;
+  /** Hidden paths and instruction files in the patch: never published, whatever the guard let through. */
+  blocked: string[];
+  binary: string[];
 };
-export type PublishInput = { hash: string; branch: string; message: string; remote: string; author: { name: string; email: string } };
+export type PublishInput = { hash: string; branch: string; message: string; remote: string; /** the owner's project */ source: string; author: { name: string; email: string } };
 
 const MAX_SHOWN = 200_000;
-const MAX_PATCH = 5_000_000;
-/** The copy's own files that are not the guest's work. */
-const NOT_THE_WORK = [":(exclude).team-attachments", ":(exclude).claude"];
+/** Not the guest's work. */
+const PATCH_EXCLUDES = [":(exclude).team-attachments"];
+const INSTRUCTION_FILES = new Set(["claude.md", "claude.local.md", "agents.md"]);
+/** No clean filters (lfs and such) from the owner's config run on the guest's files. */
+const NO_FILTERS = ["-c", "core.attributesFile=/dev/null", "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
+/** What a guest must not publish: any hidden path component, and instruction files (the guard's rule, on any depth). */
+export const blockedPath = (path: string) => path.split("/").some((c) => c.startsWith(".") || INSTRUCTION_FILES.has(fold(c)));
 
 /** The branch a guest starts from: the remote's default, else main or master, else what is checked out. */
 async function defaultBranch(source: string): Promise<string | null> {
@@ -129,79 +142,123 @@ export function guestCopies(root: string, guardSource: () => string): GuestCopie
   const marker = (key: string) => join(root, `${id(key)}.armed`);
   const settings = (key: string) => join(copy(key), ".claude", "settings.local.json");
 
-  async function patchOf(key: string): Promise<GuestPatch & { full: string }> {
+  /** One thing at a time per conversation: preview, publish and the next guest call do not interleave. */
+  const chains = new Map<string, Promise<unknown>>();
+  const locked = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (chains.get(key) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.catch(() => {});
+    chains.set(key, tail);
+    void tail.then(() => chains.get(key) === tail && chains.delete(key));
+    return run;
+  };
+
+  /**
+   * The patch the guest left, read through a temporary copy of the index: the copy's own index and
+   * working tree stay as they are (`git diff | git apply` by hand still works). skip-worktree paths
+   * (sanitize) keep their flags in the index copy, so they are not in the patch.
+   */
+  async function patchOf(key: string): Promise<GuestPatch> {
     const dir = copy(key);
     if (!existsSync(join(dir, ".git"))) throw new Error("рабочей копии этого вызова нет");
-    // The copy is the guest's own clone: staging in it changes nothing of the owner's. skip-worktree
-    // paths (sanitize) are never staged, so what the plugin removed or neutralized is not in the patch.
-    await git(dir, "add", "-A", "--", ".", ...NOT_THE_WORK);
-    const base = await git(dir, "symbolic-ref", "--short", "HEAD").catch(() => "");
-    const out = await exec("git", [...GIT_SAFE, "-C", dir, "-c", "core.quotePath=false", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"], { timeout: 60_000, maxBuffer: MAX_PATCH + 1_000_000, env: gitEnv() }).then((r) => r.stdout, (e) => {
-      if ((e as { code?: string }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new Error("патч больше 5 МБ: слишком большой для PR одним кликом");
-      throw e;
-    });
-    const stat = out ? await git(dir, "diff", "--cached", "--stat", "--no-ext-diff", "HEAD") : "";
-    return { full: out, stat, shown: out.slice(0, MAX_SHOWN), truncated: out.length > MAX_SHOWN, hash: createHash("sha256").update(out).digest("hex"), empty: !out.trim(), base };
+    const idx = join(dir, ".git", `team-index-${randomBytes(6).toString("hex")}`);
+    copyFileSync(join(dir, ".git", "index"), idx);
+    const g = async (...args: string[]) => (await exec("git", [...GIT_SAFE, ...NO_FILTERS, "-C", dir, "-c", "core.quotePath=false", ...args], { timeout: 60_000, maxBuffer: 64_000_000, env: { ...gitEnv(), GIT_INDEX_FILE: idx, GIT_ATTR_NOSYSTEM: "1" } })).stdout;
+    try {
+      await g("add", "-A", "--", ".", ...PATCH_EXCLUDES);
+      const tree = (await g("write-tree")).trim();
+      const baseSha = (await g("rev-parse", "HEAD")).trim();
+      const base = (await g("symbolic-ref", "--short", "HEAD").catch(() => "")).trim();
+      const empty = tree === (await g("rev-parse", "HEAD^{tree}")).trim();
+      const out = empty ? "" : await g("diff", "--cached", "--no-ext-diff", "--no-textconv", "HEAD");
+      const names = (await g("diff", "--cached", "--name-only", "-z", "HEAD")).split("\0").filter(Boolean);
+      const binary = (await g("diff", "--cached", "--numstat", "HEAD")).split("\n").filter((l) => l.startsWith("-\t-\t")).map((l) => l.slice(4));
+      return {
+        stat: empty ? "" : (await g("diff", "--cached", "--stat", "--no-ext-diff", "HEAD")).trim(),
+        shown: out.slice(0, MAX_SHOWN),
+        truncated: out.length > MAX_SHOWN,
+        hash: tree,
+        empty,
+        base,
+        baseSha,
+        blocked: names.filter(blockedPath),
+        binary,
+      };
+    } finally {
+      rmSync(idx, { force: true });
+    }
+  }
+
+  async function prepareCopy(key: string, source: string): Promise<string> {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const guard = join(root, "guard.cjs");
+    writeFileSync(guard, guardSource());
+    const dir = copy(key);
+    if (!existsSync(join(dir, ".git"))) {
+      rmSync(dir, { recursive: true, force: true });
+      const branch = await defaultBranch(source);
+      await exec("git", [...GIT_SAFE, "clone", "--no-local", "--single-branch", "--no-tags", ...(branch ? ["--branch", branch] : []), source, dir], { timeout: 300_000, env: gitEnv() });
+      await git(dir, "remote", "remove", "origin");
+      appendFileSync(join(dir, ".git", "info", "exclude"), "\n.claude/settings.local.json\n");
+    }
+    // Every time: the copy's .claude/ holds only the settings written below.
+    await sanitize(dir);
+    mkdirSync(join(dir, ".claude"), { recursive: true });
+    // `|| exit 2`: a guard that cannot run blocks the tool instead of letting it through.
+    // This process's own runtime: no `node` on PATH is needed (the variable makes Electron act as node).
+    const hooks = [{ type: "command", command: `ELECTRON_RUN_AS_NODE=1 ${quoted(process.execPath)} ${quoted(guard)} ${quoted(dir)} ${quoted(marker(key))} || exit 2` }];
+    // Local settings win over the person's own: hooks stay on, and the dangerous tools are
+    // denied by permission rules too, which do not depend on hooks.
+    const guarded = {
+      disableAllHooks: false,
+      permissions: { deny: ["Bash", "WebFetch", "WebSearch", "Agent", "Task"] },
+      hooks: { SessionStart: [{ hooks }], UserPromptSubmit: [{ hooks }], PreToolUse: [{ matcher: "*", hooks }] },
+    };
+    writeFileSync(settings(key), JSON.stringify(guarded, null, 2));
+    rmSync(marker(key), { force: true });
+    return dir;
   }
 
   return {
-    async diff(key) {
-      const { full: _full, ...p } = await patchOf(key);
-      return p;
-    },
-    async publish(key, o) {
-      const dir = copy(key);
-      const p = await patchOf(key);
-      if (p.empty) throw new Error("в копии нет изменений");
-      if (p.hash !== o.hash) throw new Error("патч изменился после того, как вы его просмотрели: откройте diff заново");
-      if (!p.base) throw new Error("копия не на ветке: нечего брать за основу PR");
-      if (!/^[A-Za-z0-9._\/-]+$/.test(o.branch) || o.branch.startsWith("-")) throw new Error("недопустимое имя ветки");
-      await git(dir, "checkout", "-q", "-b", o.branch);
-      try {
-        await git(dir, "-c", `user.name=${o.author.name}`, "-c", `user.email=${o.author.email}`, "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", o.message);
-        // a plain push, never forced: an existing branch of that name is refused by the remote
-        await git(dir, "push", "--", o.remote, `refs/heads/${o.branch}:refs/heads/${o.branch}`);
-      } catch (e) {
-        // the guest's work stays in the copy as it was: undo the commit, go back, drop the branch
-        await git(dir, "reset", "-q", "--soft", p.base).catch(() => {});
-        await git(dir, "checkout", "-q", p.base).catch(() => {});
-        await git(dir, "branch", "-q", "-D", o.branch).catch(() => {});
-        throw e;
-      }
-      // pushed: the copy goes back to the branch it started from, clean
-      await git(dir, "checkout", "-q", p.base);
-      await git(dir, "reset", "-q", "--hard", "HEAD");
-      return { base: p.base };
-    },
-    async prepare(key, source) {
-      mkdirSync(root, { recursive: true, mode: 0o700 });
-      const guard = join(root, "guard.cjs");
-      writeFileSync(guard, guardSource());
-      const dir = copy(key);
-      if (!existsSync(join(dir, ".git"))) {
-        rmSync(dir, { recursive: true, force: true });
-        const branch = await defaultBranch(source);
-        await exec("git", [...GIT_SAFE, "clone", "--no-local", "--single-branch", "--no-tags", ...(branch ? ["--branch", branch] : []), source, dir], { timeout: 300_000, env: gitEnv() });
-        await git(dir, "remote", "remove", "origin");
-        appendFileSync(join(dir, ".git", "info", "exclude"), "\n.claude/settings.local.json\n");
-      }
-      // Every time: the copy's .claude/ holds only the settings written below.
-      await sanitize(dir);
-      mkdirSync(join(dir, ".claude"), { recursive: true });
-      // `|| exit 2`: a guard that cannot run blocks the tool instead of letting it through.
-      // This process's own runtime: no `node` on PATH is needed (the variable makes Electron act as node).
-      const hooks = [{ type: "command", command: `ELECTRON_RUN_AS_NODE=1 ${quoted(process.execPath)} ${quoted(guard)} ${quoted(dir)} ${quoted(marker(key))} || exit 2` }];
-      // Local settings win over the person's own: hooks stay on, and the dangerous tools are
-      // denied by permission rules too, which do not depend on hooks.
-      const guarded = {
-        disableAllHooks: false,
-        permissions: { deny: ["Bash", "WebFetch", "WebSearch", "Agent", "Task"] },
-        hooks: { SessionStart: [{ hooks }], UserPromptSubmit: [{ hooks }], PreToolUse: [{ matcher: "*", hooks }] },
-      };
-      writeFileSync(settings(key), JSON.stringify(guarded, null, 2));
-      rmSync(marker(key), { force: true });
-      return dir;
-    },
+    prepare: (key, source) => locked(key, () => prepareCopy(key, source)),
+    diff: (key) => locked(key, () => patchOf(key)),
+    publish: (key, o) =>
+      locked(key, async () => {
+        const dir = copy(key);
+        const p = await patchOf(key);
+        if (p.empty) throw new Error("в копии нет изменений");
+        if (p.hash !== o.hash) throw new Error("патч изменился после того, как вы его просмотрели: откройте diff заново");
+        if (p.truncated) throw new Error("патч слишком большой, чтобы просмотреть целиком: PR из него не делается");
+        if (p.blocked.length) throw new Error(`в патче скрытые или служебные файлы (${p.blocked.slice(0, 5).join(", ")}): PR из такого патча не делается`);
+        if (!p.base) throw new Error("копия не на ветке: нечего брать за основу PR");
+        if (!/^[A-Za-z0-9._\/-]+$/.test(o.branch) || o.branch.startsWith("-")) throw new Error("недопустимое имя ветки");
+        // The copy is a clone of the owner's local branch: commits that are not on origin would be pushed with the patch, unseen.
+        const onOrigin = await git(o.source, "merge-base", "--is-ancestor", p.baseSha, `refs/remotes/origin/${p.base}`).then(() => true, () => false);
+        if (!onOrigin) throw new Error(`копия начата от коммита, которого нет в origin/${p.base} проекта (локальная ${p.base} впереди origin или origin не обновлён): запушьте её или сделайте git fetch и позовите агента заново`);
+        const idx = join(dir, ".git", `team-index-${randomBytes(6).toString("hex")}`);
+        copyFileSync(join(dir, ".git", "index"), idx);
+        try {
+          const env = { ...gitEnv(), GIT_INDEX_FILE: idx, GIT_ATTR_NOSYSTEM: "1" };
+          const g = async (...args: string[]) => (await exec("git", [...GIT_SAFE, ...NO_FILTERS, "-C", dir, ...args], { timeout: 300_000, maxBuffer: 64_000_000, env })).stdout.trim();
+          await g("add", "-A", "--", ".", ...PATCH_EXCLUDES);
+          const tree = await g("write-tree");
+          if (tree !== o.hash) throw new Error("патч изменился после того, как вы его просмотрели: откройте diff заново");
+          const commit = await g("-c", `user.name=${o.author.name}`, "-c", `user.email=${o.author.email}`, "commit-tree", tree, "-p", p.baseSha, "-m", o.message);
+          // a plain push of a commit, never forced: an existing branch of that name is refused by the remote
+          await g("push", "--", o.remote, `${commit}:refs/heads/${o.branch}`).catch((e) => {
+            const text = (e instanceof Error ? e.message : String(e)).split(dir).join(".");
+            throw new Error(/rejected|already exists|non-fast-forward/i.test(text) ? `ветка ${o.branch} уже есть в репозитории: смените заголовок PR` : `push не удался: ${text.slice(0, 400)}`);
+          });
+        } finally {
+          rmSync(idx, { force: true });
+        }
+        return { base: p.base };
+      }),
+    settle: (key) =>
+      locked(key, async () => {
+        const dir = copy(key);
+        await git(dir, "reset", "-q", "--hard", "HEAD");
+        await git(dir, "clean", "-fdq", "-e", ".team-attachments");
+      }),
     attach(key, fileId, name, bytes) {
       // The id prefix keeps a colleague's CLAUDE.md or AGENTS.md from being loaded as instructions,
       // and two files of one name from overwriting each other.

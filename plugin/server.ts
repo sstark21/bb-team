@@ -14,7 +14,6 @@
 // Config: ~/.bb/plugins/team/team.env with TEAM_URL and TEAM_TOKEN (0600,
 // filled through `bb secret request`, the same way as the hub plugin).
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -60,7 +59,8 @@ import { findRefs, MAX_REFS_PER_MESSAGE } from "./lib/refs";
 import { Runs, type Preset, type RetryDecision, type ThreadsPort } from "./lib/runs";
 import { findTurn, type TurnEvent } from "./lib/turns";
 import { issueDraft, issueReply } from "./lib/issue";
-import { defaultPrTitle, ghPrCreate, githubRepo, prBody, prBranch } from "./lib/pr";
+import { compareUrl, defaultPrTitle, GH_BINS, ghPrCreate, ghReady, githubRepo, prBody, prBranch, prPostText } from "./lib/pr";
+import { git as gitIn } from "./lib/guest";
 import { linkData, pageCard, Unfurler, type GithubAuth, type PageCard } from "./lib/unfurl";
 import { UPDATE_ACTIONS, Updater, updateViewSchema } from "./lib/update";
 import { bbUpdatePorts } from "./lib/update-bb";
@@ -208,11 +208,11 @@ export const rpcContract = defineRpcContract({
   /** The owner looks at the patch a guest call left in the copy. */
   prPreview: {
     input: z.object({ invocationId: z.string() }).strict(),
-    output: z.object({ agent: z.string(), repo: z.string(), base: z.string(), title: z.string(), stat: z.string(), patch: z.string(), truncated: z.boolean(), hash: z.string() }),
+    output: z.object({ agent: z.string(), repo: z.string(), base: z.string(), title: z.string(), stat: z.string(), patch: z.string(), truncated: z.boolean(), blocked: z.array(z.string()), binary: z.array(z.string()), hash: z.string() }),
   },
   /** The owner confirms the patch they saw (by its hash): branch, commit, push, PR. */
   prCreate: {
-    input: z.object({ invocationId: z.string(), hash: z.string().length(64), title: z.string().trim().min(1).max(200) }).strict(),
+    input: z.object({ invocationId: z.string(), hash: z.string().min(40).max(64), title: z.string().trim().min(1).max(200) }).strict(),
     output: z.object({ url: z.string() }),
   },
   /** A colleague asks the owner of a closed agent to open it. */
@@ -446,7 +446,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         if (!bin) return ok(null);
         execFile(bin, ["auth", "token"], { timeout: 5000 }, (error, stdout) => (error ? tryAt(rest) : ok(stdout.trim() || null)));
       };
-      tryAt(["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]);
+      tryAt(GH_BINS);
     });
   async function githubAuth(): Promise<GithubAuth> {
     const fromEnv = integrationEnv().github;
@@ -880,7 +880,10 @@ export default function teamPlugin(bb: BbPluginApi) {
   /** The guest copy of a finished call, if the call is this bb's and the copy is still there. */
   const prCopyKey = (invocationId: string): string | null => {
     const r = runs.run(invocationId);
-    return r && r.status === "done" && r.outcome === "done" && guests.ready(r.conv_key) ? r.conv_key : null;
+    if (!r || r.status !== "done" || r.outcome !== "done" || !guests.ready(r.conv_key)) return null;
+    // only the newest call of the conversation holds the patch that is in the copy now, and not while another runs
+    if (runs.openIn(r.conv_key) || runs.latestIn(r.conv_key)?.invocation_id !== invocationId || runs.prUrl(invocationId)) return null;
+    return r.conv_key;
   };
   const pageInvocation = (i: Invocation): PageInvocation => ({
     id: i.id,
@@ -993,17 +996,15 @@ export default function teamPlugin(bb: BbPluginApi) {
     if (!inv || inv.owner_id !== snap.me?.id) throw new Error("PR можно сделать только из вызова вашего агента");
     if (runMode(inv) !== "guest") throw new Error("это не гостевой вызов: его правки уже в вашем проекте");
     const key = prCopyKey(invocationId);
-    if (!key) throw new Error("вызов не завершён или рабочей копии уже нет");
-    const open = db.prepare(`SELECT 1 FROM runs WHERE conv_key = ? AND status IN ('waiting', 'starting', 'running', 'replying') LIMIT 1`).get(key);
-    if (open) throw new Error("в этой ветке ещё идёт вызов агента: дождитесь его конца, патч меняется");
+    if (!key) throw new Error("PR из этого вызова не сделать: он не завершён, в ветке идёт или был более новый вызов, копии уже нет или PR уже создан");
     const agent = agentById(inv.agent_id);
     const cfg = agent ? localAgent(agent.handle) : null;
     if (!agent || !cfg) throw new Error("агент не настроен в этом bb");
     const project = await threads.projectHost(repoOfKey(key) ?? cfg.project_id);
     if (!project.path) throw new Error("проект агента не на этой машине");
-    const run = async (...args: string[]) => (await promisify(execFile)("git", ["-c", "core.hooksPath=/dev/null", "-C", project.path!, ...args], { timeout: 20_000 })).stdout.trim();
-    const remote = await run("remote", "get-url", "origin").catch(() => "");
-    const repo = githubRepo(remote);
+    const run = (...args: string[]) => gitIn(project.path!, ...args);
+    const repo = githubRepo(await run("remote", "get-url", "origin").catch(() => ""));
+    const remote = await run("remote", "get-url", "--push", "origin").catch(() => "");
     if (!repo) throw new Error("PR умеет делать только в GitHub: у проекта нет remote origin на github.com");
     const name = await run("config", "user.name").catch(() => "");
     const email = await run("config", "user.email").catch(() => "");
@@ -1225,7 +1226,7 @@ export default function teamPlugin(bb: BbPluginApi) {
         const t = await prTarget(invocationId);
         const p = await guests.diff(t.key);
         if (p.empty) throw new Error("агент не оставил изменений в копии: PR делать не из чего");
-        return { agent: t.agent, repo: t.repo, base: p.base, title: defaultPrTitle(runs.run(invocationId)?.reply ?? "", t.agent), stat: p.stat, patch: p.shown, truncated: p.truncated, hash: p.hash };
+        return { agent: t.agent, repo: t.repo, base: p.base, title: defaultPrTitle(runs.run(invocationId)?.reply ?? "", t.agent), stat: p.stat, patch: p.shown, truncated: p.truncated, blocked: p.blocked, binary: p.binary, hash: p.hash };
       } catch (e) {
         throw refuse("invalid", scrubSecrets(errText(e)));
       }
@@ -1233,12 +1234,23 @@ export default function teamPlugin(bb: BbPluginApi) {
     prCreate: async ({ invocationId, hash, title }) => {
       try {
         const t = await prTarget(invocationId);
+        // before anything leaves the machine: the PR can be opened at all
+        await ghReady(t.path);
         const branch = prBranch(t.agent, title, invocationId);
         const stat = (await guests.diff(t.key)).stat;
-        const { base } = await guests.publish(t.key, { hash, branch, message: `${title}\n\nПатч агента @${t.agent} (гостевой вызов ${invocationId}), подтверждён владельцем.`, remote: t.remote, author: t.author });
-        const url = await ghPrCreate({ repo: t.repo, head: branch, base, title, body: prBody({ agent: t.agent, owner: snap.me?.name ?? "?", requester: t.requester, channel: t.channel, rootId: t.rootId, stat }), cwd: t.path });
-        // the guest and the thread see where the patch went; best effort
-        void client?.post({ channel: t.channelId, root_id: t.rootId, text: `PR из патча @${t.agent}: ${url}` }).then((r) => upsertMessage(r.message)).catch(() => {});
+        const { base } = await guests.publish(t.key, { hash, branch, message: `${title}\n\nPatch of the guest agent ${t.agent} (call ${invocationId}), confirmed by the agent's owner.`, remote: t.remote, source: t.path, author: t.author });
+        let url: string;
+        try {
+          url = await ghPrCreate({ repo: t.repo, head: branch, base, title, body: prBody({ agent: t.agent, owner: snap.me?.name ?? "?", requester: t.requester, channel: t.channel, rootId: t.rootId, stat }), cwd: t.path });
+        } catch (e) {
+          // pushed, so the copy keeps the patch; say where the branch is
+          throw new Error(`ветка ${branch} запушена в ${t.repo}, но PR не создан: ${errText(e)}. Создайте его вручную: ${compareUrl(t.repo, base, branch)}`);
+        }
+        runs.savePr(invocationId, url);
+        await guests.settle(t.key);
+        changed();
+        // the thread sees where the patch went; best effort
+        void client?.post({ channel: t.channelId, root_id: t.rootId, text: prPostText(t.agent, url) }).then((r) => upsertMessage(r.message)).catch(() => {});
         return { url };
       } catch (e) {
         throw refuse("invalid", scrubSecrets(errText(e)));

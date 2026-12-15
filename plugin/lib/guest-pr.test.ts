@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { guestCopies } from "./guest";
-import { defaultPrTitle, githubRepo, prBranch } from "./pr";
+import { defaultPrTitle, githubRepo, prBody, prBranch, prPostText } from "./pr";
 
 const guardSource = () => readFileSync(join(import.meta.dir, "..", "guard", "guard.cjs"), "utf8");
 let dir: string;
@@ -26,6 +26,8 @@ beforeAll(async () => {
   writeFileSync(join(source, "CLAUDE.md"), "rules @~/secret.md\n");
   git(source, "add", "-A");
   git(source, "commit", "-qm", "init");
+  git(source, "remote", "add", "origin", remote);
+  git(source, "push", "-q", "origin", "main");
   copy = await guests().prepare("c1", source);
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -34,7 +36,7 @@ describe("guest patch to PR", () => {
   test("no changes: the patch is empty", async () => {
     const p = await guests().diff("c1");
     expect(p.empty).toBe(true);
-    await expect(guests().publish("c1", { hash: p.hash, branch: "team/x", message: "m", remote, author })).rejects.toThrow("нет изменений");
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/x", message: "m", remote, source, author })).rejects.toThrow("нет изменений");
   });
 
   test("the diff has the guest's edits, not the plugin's sanitizing or the attachments", async () => {
@@ -55,32 +57,79 @@ describe("guest patch to PR", () => {
   test("publish refuses a patch that changed after it was shown", async () => {
     const p = await guests().diff("c1");
     writeFileSync(join(copy, "late.txt"), "late\n");
-    await expect(guests().publish("c1", { hash: p.hash, branch: "team/late", message: "m", remote, author })).rejects.toThrow("изменился");
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/late", message: "m", remote, source, author })).rejects.toThrow("изменился");
     rmSync(join(copy, "late.txt"));
   });
 
   test("a bad branch name is refused before anything happens", async () => {
     const p = await guests().diff("c1");
-    await expect(guests().publish("c1", { hash: p.hash, branch: "--upload-pack=x", message: "m", remote, author })).rejects.toThrow("имя ветки");
+    await expect(guests().publish("c1", { hash: p.hash, branch: "--upload-pack=x", message: "m", remote, source, author })).rejects.toThrow("имя ветки");
   });
 
   test("a failed push leaves the guest's work in the copy", async () => {
     const p = await guests().diff("c1");
-    await expect(guests().publish("c1", { hash: p.hash, branch: "team/fail", message: "m", remote: join(dir, "nope.git"), author })).rejects.toThrow();
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/fail", message: "m", remote: join(dir, "nope.git"), source, author })).rejects.toThrow();
     expect(git(copy, "symbolic-ref", "--short", "HEAD")).toBe("main");
-    expect(git(copy, "branch", "--list", "team/fail")).toBe("");
     expect((await guests().diff("c1")).hash).toBe(p.hash);
   });
 
   test("publish commits as the owner, pushes the branch and puts the copy back", async () => {
     const p = await guests().diff("c1");
-    const r = await guests().publish("c1", { hash: p.hash, branch: "team/ok", message: "Add two", remote, author });
+    const r = await guests().publish("c1", { hash: p.hash, branch: "team/ok", message: "Add two", remote, source, author });
     expect(r.base).toBe("main");
     expect(git(remote, "log", "-1", "--format=%an <%ae>|%s", "team/ok")).toBe("Owner <owner@example.com>|Add two");
     expect(git(remote, "show", "team/ok:a.txt")).toBe("one\ntwo");
     expect(git(remote, "ls-tree", "-r", "--name-only", "team/ok")).not.toContain("team-attachments");
     expect(git(copy, "symbolic-ref", "--short", "HEAD")).toBe("main");
+    // the copy is untouched until settle(): the patch is still there, and so are the index and the tree
+    expect((await guests().diff("c1")).empty).toBe(false);
+    expect(git(copy, "diff", "--cached", "--name-only")).toBe("");
+    expect(git(copy, "diff", "HEAD")).toContain("+two");
+    await guests().settle("c1");
     expect((await guests().diff("c1")).empty).toBe(true);
+  });
+
+  test("a branch name taken on the remote is a plain message", async () => {
+    writeFileSync(join(copy, "again.txt"), "x\n");
+    const p = await guests().diff("c1");
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/ok", message: "m", remote, source, author })).rejects.toThrow("уже есть");
+    rmSync(join(copy, "again.txt"));
+  });
+
+  test("hidden paths and instruction files, at any depth, are never published", async () => {
+    mkdirSync(join(copy, "sub"), { recursive: true });
+    writeFileSync(join(copy, "sub", "CLAUDE.md"), "@~/x\n");
+    writeFileSync(join(copy, ".mcp.json"), "{}");
+    const p = await guests().diff("c1");
+    expect(p.blocked.sort()).toEqual([".mcp.json", "sub/CLAUDE.md"]);
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/blocked", message: "m", remote, source, author })).rejects.toThrow("скрытые");
+    rmSync(join(copy, "sub"), { recursive: true });
+    rmSync(join(copy, ".mcp.json"));
+  });
+
+  test("a patch too big to read in full is not published", async () => {
+    writeFileSync(join(copy, "big.txt"), "x".repeat(250_000));
+    const p = await guests().diff("c1");
+    expect(p.truncated).toBe(true);
+    await expect(guests().publish("c1", { hash: p.hash, branch: "team/big", message: "m", remote, source, author })).rejects.toThrow("целиком");
+    rmSync(join(copy, "big.txt"));
+  });
+
+  test("commits of the owner's local branch that are not on origin are refused", async () => {
+    git(source, "checkout", "-q", "-b", "ahead");
+    writeFileSync(join(source, "local.txt"), "unpushed\n");
+    git(source, "add", "-A");
+    git(source, "commit", "-qm", "unpushed");
+    git(source, "branch", "-q", "-f", "main", "ahead");
+    git(source, "checkout", "-q", "main");
+    const c2 = await guests().prepare("c2", source);
+    writeFileSync(join(c2, "b.txt"), "b\n");
+    const p = await guests().diff("c2");
+    await expect(guests().publish("c2", { hash: p.hash, branch: "team/ahead", message: "m", remote, source, author })).rejects.toThrow("origin/main");
+  });
+
+  test("the copy's own index is not touched by the preview", async () => {
+    expect(git(copy, "status", "--porcelain")).not.toContain("A ");
   });
 });
 
@@ -96,6 +145,11 @@ describe("pr helpers", () => {
     expect(prBranch("kot", "Fix: the БАГ in a.ts!", "inv_abc123XYZ")).toBe("team/kot-fix-the-in-a-ts-123XYZ");
     expect(prBranch("k o", "!!!", "inv_1")).toMatch(/^team\/ko-inv1$/);
     expect(prBranch("kot", "x", "a")).toMatch(/^[A-Za-z0-9._/-]+$/);
+  });
+  test("the thread note does not mention the agent (an @ would call it)", () => {
+    const text = prPostText("kot", "https://github.com/o/r/pull/1");
+    expect(text).not.toContain("@");
+    expect(prBody({ agent: "kot", owner: "A", requester: null, channel: "g", rootId: 1, stat: "a ```x``` b" })).not.toMatch(/```x```/);
   });
   test("default title is the first line of the answer, not the guest note", () => {
     expect(defaultPrTitle("## Готово\nправил a.txt\n\n_Вызов коллеги: результат — патч_", "kot")).toBe("Готово");

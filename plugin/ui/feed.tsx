@@ -159,7 +159,7 @@ function PrButton({ id, rpc }: { id: string; rpc: Rpc }) {
 }
 
 function PrDialog({ id, rpc, onClose }: { id: string; rpc: Rpc; onClose: () => void }) {
-  const [p, setP] = useState<{ agent: string; repo: string; base: string; title: string; stat: string; patch: string; truncated: boolean; hash: string } | null>(null);
+  const [p, setP] = useState<{ agent: string; repo: string; base: string; title: string; stat: string; patch: string; truncated: boolean; blocked: string[]; binary: string[]; hash: string } | null>(null);
   const [title, setTitle] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -204,11 +204,13 @@ function PrDialog({ id, rpc, onClose }: { id: string; rpc: Rpc; onClose: () => v
         ) : p ? (
           <>
             <div className="text-xs text-muted-foreground">
-              Репозиторий {p.repo}, основа — {p.base}. Агент не запускал тесты. Плагин создаст ветку, один коммит от вашего git-имени, запушит её вашими правами и откроет PR через gh.
+              Репозиторий {p.repo}, основа — {p.base}. Агент не запускал тесты. Плагин создаст ветку, один коммит от вашего git-имени, запушит её вашими правами и откроет PR через gh. Пуш запускает CI репозитория на этом коде: читайте diff как код, который выполнится.
             </div>
             <pre className="whitespace-pre-wrap rounded-md bg-muted/50 p-2 text-xs">{p.stat}</pre>
             <pre className="min-h-0 flex-1 overflow-auto rounded-md border border-border p-2 font-mono text-[11px] leading-snug">{p.patch}</pre>
-            {p.truncated ? <div className="text-xs text-muted-foreground">Показано начало патча; в PR уйдёт весь.</div> : null}
+            {p.binary.length ? <div className="text-xs">Бинарные файлы (содержимое выше не показано): {p.binary.join(", ")}</div> : null}
+            {p.truncated ? <div className="text-xs text-destructive">Патч больше 200 КБ: прочитать его целиком здесь нельзя, поэтому PR из него не делается. Примите правки вручную: git -C &lt;копия&gt; diff HEAD.</div> : null}
+            {p.blocked.length ? <div className="text-xs text-destructive">В патче скрытые или служебные файлы ({p.blocked.slice(0, 5).join(", ")}): такой патч в PR не уходит.</div> : null}
             <label className="block space-y-1 text-xs">
               <span className="text-muted-foreground">Заголовок PR</span>
               <input className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm" value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
@@ -218,7 +220,7 @@ function PrDialog({ id, rpc, onClose }: { id: string; rpc: Rpc; onClose: () => v
               <button type="button" className={btn} onClick={onClose}>
                 Отмена
               </button>
-              <button type="button" className={btnPrimary} disabled={busy || !title.trim()} onClick={() => void create()}>
+              <button type="button" className={btnPrimary} disabled={busy || !title.trim() || p.truncated || p.blocked.length > 0} onClick={() => void create()}>
                 {busy ? "Создаю…" : "Подтвердить и создать PR"}
               </button>
             </div>
