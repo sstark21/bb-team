@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { callSchema } from "../../plugin/lib/protocol";
-import { Calls, EMPTY_CALL_MS, livekitFromEnv, MAX_CALL_MS, signHs256, TOKEN_TTL_S, verifyHs256 } from "../src/calls";
+import { frameAncestorsFromEnv } from "../src/call-page";
+import { Calls, EMPTY_CALL_MS, livekitFromEnv, MAX_CALL_MS, NOBODY_JOINED_MS, signHs256, TOKEN_TTL_S, verifyHs256 } from "../src/calls";
 import { startServer } from "../src/http";
 import { Room, type Member } from "../src/room";
 
@@ -112,7 +113,30 @@ test("the wire keeps provider jaas for an embedded call: plugins 0.8–0.10 pars
   const { call } = calls.start(anna, "general");
   expect(call.provider).toBe("jaas");
   expect(callSchema.parse(calls.list()[0])).toMatchObject({ provider: "jaas", url: null });
-  expect((room.db.query(`SELECT provider FROM calls`).get() as { provider: string }).provider).toBe("livekit");
+  expect(room.db.query(`SELECT provider, backend FROM calls`).get()).toEqual({ provider: "jaas", backend: "livekit" });
+});
+
+test("rollback to server 0.7: its way of reading calls still gives every plugin a state it can parse", () => {
+  const calls = livekit();
+  calls.start(anna, "general");
+  calls.end(calls.start(boris, "general").call.id);
+  now += 20_000;
+  new Calls(room, null).start(anna, "general"); // and a meet.jit.si one
+  // server 0.7 (origin/main calls.ts: view) sends the stored provider as it is
+  const rows = room.db.query(`SELECT * FROM calls`).all() as { id: string; channel_id: string; root_id: number; provider: string; room: string; started_by: string; started_at: number; ended_at: number | null }[];
+  const old = rows.map((r) => ({ id: r.id, channel_id: r.channel_id, root_id: r.root_id, provider: r.provider, url: r.provider === "meet" ? `https://meet.jit.si/${r.room}` : null, started_by: r.started_by, started_at: r.started_at, ended_at: r.ended_at, active: [], participants: [] }));
+  expect(old).toHaveLength(3);
+  for (const c of old) expect(callSchema.safeParse(c).success).toBe(true);
+});
+
+test("the backend column is added to a database of server 0.7, its calls stay readable", () => {
+  room.db.exec(`CREATE TABLE calls (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, root_id INTEGER NOT NULL UNIQUE, provider TEXT NOT NULL, room TEXT NOT NULL, started_by TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER)`);
+  const { message } = room.postMessage(anna, { channel: room.channelByName("general")!.id, text: "📞 old" });
+  room.db.query(`INSERT INTO calls VALUES ('call_old', ?, ?, 'meet', 'bb-old', ?, ?, NULL)`).run(room.channelByName("general")!.id, message.id, anna.id, now);
+  const calls = livekit();
+  expect(calls.list()[0]).toMatchObject({ id: "call_old", provider: "meet", url: "https://meet.jit.si/bb-old" });
+  livekit(); // a second start adds nothing
+  expect((room.db.query(`PRAGMA table_info(calls)`).all() as { name: string }[]).filter((c) => c.name === "backend")).toHaveLength(1);
 });
 
 test("webhook: joins and leaves from LiveKit are who is in the call; repeats add no events", () => {
@@ -207,10 +231,24 @@ test("reconcile: LiveKit's list wins over lost webhooks; no room is nobody; Live
   expect(calls.list()[0]).toMatchObject({ active: [], ended_at: null, id: call.id });
 });
 
-test("an empty call ends EMPTY_CALL_MS after the last one left; a call nobody joined waits; 12 h is the limit", () => {
+test("a LiveKit call nobody joined closes after an hour; a meet.jit.si link waits 12 h (the chat cannot know)", () => {
+  const lkCall = livekit().start(anna, "general").call;
+  const meet = new Calls(room, null).start(boris, "general").call;
+  const calls = livekit();
+  now += NOBODY_JOINED_MS - 1;
+  calls.sweep();
+  expect(calls.list().every((c) => c.ended_at === null)).toBe(true);
+  now += 2;
+  calls.sweep();
+  expect(calls.list().find((c) => c.id === lkCall.id)!.ended_at).toBe(now);
+  expect(calls.list().find((c) => c.id === meet.id)!.ended_at).toBeNull();
+});
+
+test("an empty call ends EMPTY_CALL_MS after the last one left; one in use runs up to 12 h", () => {
   const calls = livekit();
   const a = calls.start(anna, "general").call;
   const b = calls.start(boris, "general").call;
+  send(calls, hook("participant_joined", roomOf(b.id), boris.id));
   send(calls, hook("participant_joined", roomOf(a.id), anna.id));
   now += 60_000;
   send(calls, hook("participant_left", roomOf(a.id), anna.id));
@@ -229,14 +267,14 @@ test("an empty call ends EMPTY_CALL_MS after the last one left; a call nobody jo
 test("an open JaaS call of server 0.7 is refused and closed: that support is gone", () => {
   const calls = livekit();
   const { call } = calls.start(anna, "general");
-  room.db.query(`UPDATE calls SET provider = 'jaas'`).run();
+  room.db.query(`UPDATE calls SET backend = NULL`).run(); // as server 0.7 stored a JaaS call
   expect(() => calls.join(anna, call.id)).toThrow("JaaS");
   calls.sweep();
   expect(calls.list()[0]!.ended_at).toBe(now);
 });
 
 test("http: start and join need a member token; the page, its script and the webhook do not", async () => {
-  const srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {}, livekit: lk, fetch: fakeFetch });
+  const srv = startServer(room, { port: 0, hostname: "127.0.0.1", dataDir: dir, log: () => {}, livekit: lk, fetch: fakeFetch, callFrameAncestors: ["https://bb.example.com"] });
   const post = (path: string, token: string | null, body: unknown = {}) =>
     fetch(srv.url + path, { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
   try {
@@ -250,6 +288,7 @@ test("http: start and join need a member token; the page, its script and the web
     expect(csp).toContain("script-src 'self';");
     expect(csp).toContain("connect-src 'self' wss://rtc.example.com https://rtc.example.com;");
     expect(csp).not.toContain("unsafe");
+    expect(csp).toContain("frame-ancestors 'self' http://127.0.0.1:* http://localhost:* https://bb.example.com");
     const html = await page.text();
     expect(html).not.toMatch(/<script>|<style>|https?:\/\//);
     const js = await fetch(srv.url + "/api/call/page.js");
@@ -264,6 +303,8 @@ test("http: start and join need a member token; the page, its script and the web
     const h = hook("participant_joined", roomOf(started.call.id), anna.id);
     const hookPost = (auth: string, body: BodyInit, extra: RequestInit = {}) => fetch(srv.url + "/api/hooks/livekit", { method: "POST", headers: { authorization: auth, "content-type": "application/webhook+json" }, body, ...extra });
     expect((await hookPost(token, h.body)).status).toBe(401);
+    // through Cloudflare (the tunnel) the webhook does not exist, even correctly signed
+    expect((await hookPost(h.auth, h.body, { headers: { authorization: h.auth, "cf-connecting-ip": "203.0.113.5" } })).status).toBe(404);
     // no content-length (chunked): refused before the body is read
     const chunked = new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode(h.body)), c.close()) });
     expect((await hookPost(h.auth, chunked, { duplex: "half" } as RequestInit)).status).toBe(411);
@@ -287,4 +328,12 @@ test("http: without LiveKit keys there is no call page and no webhook", async ()
   } finally {
     srv.stop();
   }
+});
+
+test("TEAM_CALL_FRAME_ANCESTORS: origins only", () => {
+  expect(frameAncestorsFromEnv(undefined)).toEqual([]);
+  expect(frameAncestorsFromEnv(" https://bb.example.com, http://mac.tail1234.ts.net:38886 ")).toEqual(["https://bb.example.com", "http://mac.tail1234.ts.net:38886"]);
+  expect(() => frameAncestorsFromEnv("*")).toThrow();
+  expect(() => frameAncestorsFromEnv("https://x.com/path")).toThrow();
+  expect(() => frameAncestorsFromEnv("https://x.com; script-src *")).toThrow();
 });

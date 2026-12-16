@@ -36,6 +36,10 @@ services:
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
       # the room asks LiveKit who is in a call and closes ended ones over this network, not the tunnel
       LIVEKIT_API_URL: http://livekit:7880
+      # only so the room can warn in its log when it is missing (the livekit service uses it)
+      LIVEKIT_NODE_IP: ${LIVEKIT_NODE_IP:-}
+      # more origins that may show the call page in a frame, besides bb on loopback (a bb app on a remote bb server)
+      TEAM_CALL_FRAME_ANCESTORS: ${TEAM_CALL_FRAME_ANCESTORS:-}
       # "1": start an empty room although backups/ holds copies of one (otherwise the room refuses to start)
       TEAM_ALLOW_NEW_DB: ${TEAM_ALLOW_NEW_DB:-}
     networks: [team]

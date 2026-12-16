@@ -75,14 +75,28 @@ const common = {
   "x-content-type-options": "nosniff",
 };
 
+/**
+ * Who may show the page in a frame: the bb app shows plugin pages on the address of its own
+ * server, by default http://127.0.0.1:38886, so loopback on any port. A member whose bb app
+ * talks to a bb server elsewhere needs that origin in TEAM_CALL_FRAME_ANCESTORS.
+ */
+export const LOOPBACK_ANCESTORS = ["http://127.0.0.1:*", "http://localhost:*"]; // Chrome rejects http://[::1]:* here
+
+/** TEAM_CALL_FRAME_ANCESTORS: origins separated by spaces or commas (https://host[:port], http://host[:port]). A bad one throws. */
+export function frameAncestorsFromEnv(raw: string | undefined): string[] {
+  const list = (raw ?? "").split(/[\s,]+/).filter(Boolean);
+  for (const o of list) if (!/^https?:\/\/[a-z0-9.-]+(:(\d{1,5}|\*))?$/i.test(o)) throw new Error(`TEAM_CALL_FRAME_ANCESTORS: ${o} is not an origin like https://bb.example.com`);
+  return list;
+}
+
 /** The page; `livekitUrl` (wss://…) is the only other origin it may connect to. */
-export function callPage(livekitUrl: string): Response {
+export function callPage(livekitUrl: string, extraAncestors: string[] = []): Response {
   const http = livekitUrl.replace(/^ws/, "http"); // livekit-client checks a failed connection over https://…/rtc/validate
   return new Response(html, {
     headers: {
       ...common,
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${livekitUrl} ${http}; media-src 'self' blob: mediastream:; img-src 'self' data:; base-uri 'none'; form-action 'none'`,
+      "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${livekitUrl} ${http}; media-src 'self' blob: mediastream:; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self' ${[...LOOPBACK_ANCESTORS, ...extraAncestors].join(" ")}`,
       "permissions-policy": "camera=(self), microphone=(self), display-capture=()",
     },
   });

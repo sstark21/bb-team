@@ -45,6 +45,8 @@ export function livekitFromEnv(env: Record<string, string | undefined>): Livekit
 
 /** A call that everybody left ends after this long; a short gap (reload, reconnect) keeps it. */
 export const EMPTY_CALL_MS = 3 * 60_000;
+/** A LiveKit call nobody joined is closed after this long (a meet.jit.si link: the chat cannot know). */
+export const NOBODY_JOINED_MS = 3600_000;
 /** A call nobody ended is closed after this long. */
 export const MAX_CALL_MS = 12 * 3600_000;
 /** How often the server asks LiveKit who is in each open call (the webhook is the fast path). */
@@ -60,9 +62,14 @@ const START_DEDUP_MS = 15_000;
 /** The webhook token of LiveKit lives 5 min; a little skew either way. */
 const CLOCK_SKEW_S = 60;
 
-/** `jaas`: calls of server 0.7 with JaaS keys; that support is gone and open ones are closed. */
-type Provider = "meet" | "jaas" | "livekit";
-type CallRow = { id: string; channel_id: string; root_id: number; provider: Provider; room: string; started_by: string; started_at: number; ended_at: number | null };
+/**
+ * `provider` is stored as the plugins see it (meet | jaas), so a server rolled back to 0.7 still
+ * serves a state every plugin can parse. Which embedded backend a call runs on is `backend`:
+ * `livekit`, or null for a JaaS call of server 0.7 (that support is gone; open ones are closed).
+ */
+type CallRow = { id: string; channel_id: string; root_id: number; provider: "meet" | "jaas"; backend: "livekit" | null; room: string; started_by: string; started_at: number; ended_at: number | null };
+type Kind = "meet" | "livekit" | "jaas";
+const kind = (r: CallRow): Kind => (r.provider === "meet" ? "meet" : r.backend === "livekit" ? "livekit" : "jaas");
 
 // Only additions: plugins and older servers keep reading the same tables.
 const SCHEMA = [
@@ -70,6 +77,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS call_presence (call_id TEXT NOT NULL, member_id TEXT NOT NULL, joined_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (call_id, member_id))`,
   `CREATE INDEX IF NOT EXISTS calls_room ON calls (room)`,
 ];
+/** Columns added after a table was created (ALTER TABLE has no IF NOT EXISTS). */
+const COLUMNS: [table: string, column: string, type: string][] = [["calls", "backend", "TEXT"]];
 
 const b64url = (v: string | Buffer) => Buffer.from(v).toString("base64url");
 
@@ -112,6 +121,10 @@ export class Calls {
     opts: { fetch?: Fetch; log?: (s: string) => void } = {},
   ) {
     for (const s of SCHEMA) room.db.exec(s);
+    for (const [table, column, type] of COLUMNS) {
+      const have = (room.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
+      if (!have) room.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
     this.fetch = opts.fetch ?? ((input, init) => fetch(input, init));
     this.log = opts.log ?? ((s) => console.log(s));
   }
@@ -130,8 +143,8 @@ export class Calls {
       id: r.id,
       channel_id: r.channel_id,
       root_id: r.root_id,
-      // "jaas" on the wire means «joined through the room's call page»: plugins 0.8–0.10 know only meet and jaas
-      provider: r.provider === "meet" ? "meet" : "jaas",
+      // "jaas" means «joined through the room's call page»: plugins 0.8–0.10 know only meet and jaas
+      provider: r.provider,
       url: r.provider === "meet" ? `https://meet.jit.si/${r.room}` : null,
       started_by: r.started_by,
       started_at: r.started_at,
@@ -157,12 +170,14 @@ export class Calls {
     const now = this.room.now();
     const recent = this.db.query(`SELECT * FROM calls WHERE channel_id = ? AND started_by = ? AND ended_at IS NULL AND started_at > ?`).get(ch.id, caller.id, now - START_DEDUP_MS) as CallRow | null;
     if (recent) return { call: this.view(recent), message: this.room.message(recent.root_id)! };
-    const provider: Provider = this.livekit ? "livekit" : "meet";
+    const provider = this.livekit ? "jaas" : "meet";
     const name = `bb-${randomBytes(18).toString("base64url")}`;
     const text = provider === "meet" ? `📞 Созвон: https://meet.jit.si/${name}` : "📞 Созвон. Войти: кнопка под этим сообщением на странице «Команда». Кнопки нет — обновите плагин team до 0.10.";
     const { message } = this.room.postMessage(caller, { channel: ch.id, text });
     const id = `call_${randomBytes(9).toString("hex")}`;
-    this.db.query(`INSERT INTO calls (id, channel_id, root_id, provider, room, started_by, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(id, ch.id, message.id, provider, name, caller.id, now);
+    this.db
+      .query(`INSERT INTO calls (id, channel_id, root_id, provider, backend, room, started_by, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, ch.id, message.id, provider, this.livekit ? "livekit" : null, name, caller.id, now);
     return { call: this.changed(id), message };
   }
 
@@ -172,7 +187,7 @@ export class Calls {
     if (r.ended_at !== null) return this.view(r);
     this.db.query(`UPDATE calls SET ended_at = ? WHERE id = ?`).run(this.room.now(), id);
     this.db.query(`UPDATE call_presence SET active = 0 WHERE call_id = ?`).run(id);
-    if (r.provider === "livekit") this.closeRoom(r.room);
+    if (kind(r) === "livekit") this.closeRoom(r.room);
     return this.changed(id);
   }
 
@@ -180,8 +195,8 @@ export class Calls {
   join(caller: Member, id: string): { url: string } | { path: string } {
     const r = this.row(id);
     if (r.ended_at !== null) throw new RoomError(409, "созвон уже завершён");
-    if (r.provider === "meet") return { url: `https://meet.jit.si/${r.room}` };
-    if (r.provider !== "livekit") throw new RoomError(409, "этот созвон шёл через JaaS, которого больше нет: начните новый");
+    if (kind(r) === "meet") return { url: `https://meet.jit.si/${r.room}` };
+    if (kind(r) !== "livekit") throw new RoomError(409, "этот созвон шёл через JaaS, которого больше нет: начните новый");
     if (!this.livekit) throw new RoomError(503, "на сервере больше нет ключей LiveKit");
     const data = { url: this.livekit.url, token: this.joinToken(caller, r.room) };
     return { path: `/api/call/page#${b64url(JSON.stringify(data))}` };
@@ -262,7 +277,7 @@ export class Calls {
     }
     const roomName = typeof ev.room?.name === "string" ? ev.room.name : null;
     if (!roomName) return;
-    const r = this.db.query(`SELECT * FROM calls WHERE room = ? AND provider = 'livekit'`).get(roomName) as CallRow | null;
+    const r = this.db.query(`SELECT * FROM calls WHERE room = ? AND backend = 'livekit'`).get(roomName) as CallRow | null;
     if (!r) return;
     const identity = typeof ev.participant?.identity === "string" ? ev.participant.identity : null;
     const sid = typeof (ev.participant as { sid?: unknown } | undefined)?.sid === "string" ? (ev.participant as { sid: string }).sid : null;
@@ -295,7 +310,7 @@ export class Calls {
     if (!this.livekit || this.reconciling) return;
     this.reconciling = true;
     try {
-      const open = this.db.query(`SELECT * FROM calls WHERE ended_at IS NULL AND provider = 'livekit'`).all() as CallRow[];
+      const open = this.db.query(`SELECT * FROM calls WHERE ended_at IS NULL AND backend = 'livekit'`).all() as CallRow[];
       for (const r of open) {
         let res: Record<string, unknown> | null;
         try {
@@ -328,8 +343,10 @@ export class Calls {
     const open = this.db.query(`SELECT * FROM calls WHERE ended_at IS NULL`).all() as CallRow[];
     for (const r of open) {
       const p = this.db.query(`SELECT COUNT(*) n, SUM(active) active, MAX(last_seen) last FROM call_presence WHERE call_id = ?`).get(r.id) as { n: number; active: number | null; last: number | null };
-      const emptied = r.provider === "livekit" && p.n > 0 && !p.active && now - p.last! > EMPTY_CALL_MS;
-      if (r.provider === "jaas" || emptied || now - r.started_at > MAX_CALL_MS) this.end(r.id);
+      const k = kind(r);
+      const emptied = k === "livekit" && p.n > 0 && !p.active && now - p.last! > EMPTY_CALL_MS;
+      const unused = k === "livekit" && p.n === 0 && now - r.started_at > NOBODY_JOINED_MS;
+      if (k === "jaas" || emptied || unused || now - r.started_at > MAX_CALL_MS) this.end(r.id);
     }
   }
 }

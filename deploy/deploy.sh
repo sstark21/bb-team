@@ -10,6 +10,9 @@
 #   4. replace the container, wait until it is healthy, `stats` again (after)
 #   5. after must be the same copy (instance id) with no events lost. Otherwise, and when the new
 #      container does not come up, it is stopped and the way back (:prev, the predeploy copy) printed.
+#   6. calls (profile "calls" in .env): LiveKit is pulled and started only now, after the room is
+#      checked. Its failure (image, busy port, no LIVEKIT_NODE_IP) never stops the chat: a loud
+#      warning and exit code 2 at the end.
 set -euo pipefail
 HOST="${1:-${TEAM_HOST:-projects}}"
 DEST="${TEAM_DIR:-/srv/bb-team}"
@@ -31,6 +34,8 @@ COMPOSE="docker compose --env-file .env"
 # admin commands from the image just built, in a one-off container with the same mounts
 ADMIN_NEW="$COMPOSE run --rm --no-deps -T team bun server/src/admin.ts"
 ADMIN_LIVE="$COMPOSE exec -T team bun server/src/admin.ts"
+# reads deploy/.env on the host (COMPOSE_PROFILES, LIVEKIT_NODE_IP)
+ENVV="./env-value"
 
 die() { echo "deploy: $*" >&2; exit 1; }
 # ssh exits 255 when it cannot connect, and also when the connection drops mid-command (then the
@@ -114,8 +119,10 @@ fail_after() {
   exit 1
 }
 
-# 4. Replace the container and wait for its health check.
-remote_once "$IN $COMPOSE up -d --no-build" || fail_after "docker compose up failed."
+# 4. Replace the container and wait for its health check. Every profile of .env but "calls"
+#    (the room, the tunnel): LiveKit comes in step 6, so its trouble cannot take the room down.
+#    A LiveKit container already running is left as it is here.
+remote_once "$IN COMPOSE_PROFILES=\"\$($ENVV profiles-without calls)\" $COMPOSE up -d --no-build" || fail_after "docker compose up failed."
 health=""
 deadline=$((SECONDS + WAIT))
 while [ "$SECONDS" -lt "$deadline" ]; do
@@ -134,4 +141,36 @@ if [ -n "$before" ]; then
     fail_after "THE ROOM IS NOT THE SAME DATABASE: before $before, after $after. Members' bb would reload into it."
   fi
 fi
+
+# 6. Calls. From here on nothing stops the room.
+calls_problem=""
+if remote "$IN $ENVV has-profile calls"; then
+  node_ip="$(remote "$IN $ENVV get LIVEKIT_NODE_IP")" || node_ip=""
+  if [ -z "$node_ip" ]; then
+    calls_problem="LIVEKIT_NODE_IP is empty in $DEST/deploy/.env: LiveKit would announce the container's address and no media would flow. LiveKit was not started or updated."
+  elif ! remote "$IN $COMPOSE pull -q livekit"; then
+    calls_problem="could not pull the LiveKit image. LiveKit was not started or updated."
+  elif ! remote_once "$IN $COMPOSE up -d --no-build livekit"; then
+    calls_problem="docker compose up livekit failed (a busy port 7881/7882?)."
+  else
+    sleep 5
+    running="$(remote "$IN docker inspect -f '{{.State.Running}}' \$($COMPOSE ps -aq livekit) 2>/dev/null" || true)"
+    [ "$running" = true ] || calls_problem="the LiveKit container is not running 5 s after the start."
+  fi
+  [ -z "$calls_problem" ] && echo "deploy: LiveKit is up"
+else
+  echo "deploy: calls: no \"calls\" in COMPOSE_PROFILES, LiveKit not started (calls are meet.jit.si links unless LIVEKIT_* is set)"
+fi
+
 remote "'$DEST/deploy/team-admin' status"
+if [ -n "$calls_problem" ]; then
+  {
+    echo
+    echo "deploy: !!! CALLS ARE BROKEN, THE CHAT IS UP !!!"
+    echo "deploy: $calls_problem"
+    echo "deploy: the room is deployed and checked; calls through LiveKit do not work until this is fixed."
+    echo "deploy: logs: ssh $HOST \"$IN $COMPOSE logs --tail 50 livekit\""
+    echo "deploy: after the fix: ssh $HOST \"$IN $COMPOSE up -d livekit\""
+  } >&2
+  exit 2
+fi

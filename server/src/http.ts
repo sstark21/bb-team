@@ -58,7 +58,7 @@ export function servedPluginVersion(root: string): string | null {
   }
 }
 
-export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number; livekit?: LivekitConfig | null; fetch?: (input: string, init: RequestInit) => Promise<Response> }): RoomServer {
+export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number; livekit?: LivekitConfig | null; callFrameAncestors?: string[]; fetch?: (input: string, init: RequestInit) => Promise<Response> }): RoomServer {
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
   const calls = new Calls(room, opts.livekit ?? null, { log, fetch: opts.fetch });
   // build the call page now: a broken bundle shows in the log at start, not at the first call
@@ -382,7 +382,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       if (url.pathname.startsWith("/api/call/page") && req.method === "GET") {
         if (!calls.livekit) return json({ error: "not found" }, 404);
         try {
-          if (url.pathname === "/api/call/page") return callPage(calls.livekit.url);
+          if (url.pathname === "/api/call/page") return callPage(calls.livekit.url, opts.callFrameAncestors ?? []);
           if (url.pathname === "/api/call/page.js" || url.pathname === "/api/call/page.css") return await callAsset(url.pathname === "/api/call/page.js" ? "page.js" : "page.css");
         } catch (e) {
           log(`500 call page: ${e instanceof Error ? e.message : String(e)}`);
@@ -391,6 +391,9 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
         return json({ error: "not found" }, 404);
       }
       if (url.pathname === LIVEKIT_HOOK_PATH && req.method === "POST") {
+        // LiveKit posts inside compose (http://team:8787). Whatever came through Cloudflare carries
+        // cf-connecting-ip (Cloudflare sets it, a client cannot drop it): not LiveKit, not found.
+        if (req.headers.has("cf-connecting-ip")) return json({ error: "not found" }, 404);
         try {
           // anyone can reach this route: never buffer a body whose size is unknown
           const len = req.headers.get("content-length");

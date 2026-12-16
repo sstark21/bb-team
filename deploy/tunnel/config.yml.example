@@ -4,6 +4,10 @@
 tunnel: <tunnel-uuid>
 credentials-file: /etc/cloudflared/creds.json
 ingress:
+  # LiveKit posts its webhook inside compose; from outside the path does not exist
+  - hostname: team.kotproject.dev
+    path: ^/api/hooks/livekit$
+    service: http_status:404
   - hostname: team.kotproject.dev
     path: ^/(api/.*|healthz)$
     service: http://team:8787

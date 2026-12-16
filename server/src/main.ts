@@ -7,11 +7,14 @@
 //   LINEAR_WEBHOOK_SECRET  signing secret of the Linear webhook; without it POST /api/hooks/linear is 404
 //   LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET  calls on our LiveKit server (LIVEKIT_API_URL: where this
 //                    server reaches its API, default the same host over https); without them a call is a meet.jit.si link
+//   LIVEKIT_NODE_IP  public IP LiveKit announces for media (read by the livekit service; here only to warn when it is missing)
+//   TEAM_CALL_FRAME_ANCESTORS  more origins that may show the call page in a frame (a bb app on a remote bb server)
 //   TEAM_ALLOW_NEW_DB "1": start an empty room even though the backup dir holds copies of one
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { backupDue, runBackup } from "./backup";
 import { requireDatabase } from "./guard";
+import { frameAncestorsFromEnv } from "./call-page";
 import { livekitFromEnv, type LivekitConfig } from "./calls";
 import { startServer } from "./http";
 import { Room } from "./room";
@@ -35,7 +38,17 @@ try {
 }
 if (process.env.JAAS_APP_ID) console.error("JAAS_* is set, but calls through JaaS are gone since server 0.8: remove it from deploy/.env");
 console.log(`calls: ${livekit ? `LiveKit ${livekit.url}` : "meet.jit.si links"}`);
-const srv = startServer(room, { port: Number(process.env.PORT ?? 8787), dataDir, linearSecret: process.env.LINEAR_WEBHOOK_SECRET ?? null, livekit });
+if (livekit && !process.env.LIVEKIT_NODE_IP?.trim())
+  console.error(
+    "WARNING: LiveKit is on, but LIVEKIT_NODE_IP is empty. LiveKit will announce the container's address and media will not reach anyone. Set LIVEKIT_NODE_IP=<public IP of the host> in deploy/.env.",
+  );
+let callFrameAncestors: string[] = [];
+try {
+  callFrameAncestors = frameAncestorsFromEnv(process.env.TEAM_CALL_FRAME_ANCESTORS);
+} catch (e) {
+  console.error(`${e instanceof Error ? e.message : String(e)}; the call page opens only in bb on this machine and in a browser tab`);
+}
+const srv = startServer(room, { port: Number(process.env.PORT ?? 8787), dataDir, linearSecret: process.env.LINEAR_WEBHOOK_SECRET ?? null, livekit, callFrameAncestors });
 console.log(`team-room listening on ${srv.url}, data ${dataDir}`);
 
 const tick = () => {
