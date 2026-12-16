@@ -1,7 +1,12 @@
 # bb-team room on the VPS. Separate from bb-n8n-task-hub: own compose project,
-# own network, own tunnel, own data. Nothing listens on a public interface:
+# own network, own tunnel, own data. Only LiveKit's media listens on a public interface:
 #   team         127.0.0.1:${TEAM_PORT} only (health checks over ssh)
-#   cloudflared  outbound tunnel; tunnel/config.yml passes only /api/* and /healthz (profile "tunnel")
+#   cloudflared  outbound tunnel; tunnel/config.yml passes only /api/* and /healthz of the room,
+#                and the signalling of LiveKit on its own host name (profile "tunnel")
+#   livekit      calls (profile "calls"): signalling 7880 only inside this network (the tunnel),
+#                media straight to the host's public IP: 7881/tcp (ICE over TCP) and 7882/udp (one
+#                muxed port). Ports outside 20000–50000: that range is redirected to a VPN on this host.
+#                Docker publishes these ports past ufw: starting the profile opens them to the world.
 name: bb-team
 
 services:
@@ -25,12 +30,49 @@ services:
       TEAM_GUEST_CALLS: ${TEAM_GUEST_CALLS:-off}
       # signing secret of the Linear webhook (Linear → Settings → API → Webhooks); empty: no webhook route
       LINEAR_WEBHOOK_SECRET: ${LINEAR_WEBHOOK_SECRET:-}
-      # calls inside the chat through JaaS (8x8); empty: a call is a link to meet.jit.si
-      JAAS_APP_ID: ${JAAS_APP_ID:-}
-      JAAS_KEY_ID: ${JAAS_KEY_ID:-}
-      JAAS_PRIVATE_KEY_B64: ${JAAS_PRIVATE_KEY_B64:-}
+      # calls on our LiveKit (service below, profile "calls"); all three empty: a call is a link to meet.jit.si
+      LIVEKIT_URL: ${LIVEKIT_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
+      # the room asks LiveKit who is in a call and closes ended ones over this network, not the tunnel
+      LIVEKIT_API_URL: http://livekit:7880
+      # only so the room can warn in its log when it is missing (the livekit service uses it)
+      LIVEKIT_NODE_IP: ${LIVEKIT_NODE_IP:-}
+      # more origins that may show the call page in a frame, besides bb on loopback (a bb app on a remote bb server)
+      TEAM_CALL_FRAME_ANCESTORS: ${TEAM_CALL_FRAME_ANCESTORS:-}
       # "1": start an empty room although backups/ holds copies of one (otherwise the room refuses to start)
       TEAM_ALLOW_NEW_DB: ${TEAM_ALLOW_NEW_DB:-}
+    networks: [team]
+
+  livekit:
+    image: livekit/livekit-server:v1.14.0
+    restart: unless-stopped
+    profiles: ["calls"]
+    mem_limit: 512m
+    environment:
+      # "key: secret"; the same pair signs join tokens in the room and LiveKit's webhooks
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-}: ${LIVEKIT_API_SECRET:-}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        logging:
+          level: info
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+          node_ip: "${LIVEKIT_NODE_IP:-}"
+        room:
+          auto_create: true
+          empty_timeout: 300
+          departure_timeout: 20
+          max_participants: 20
+        webhook:
+          api_key: "${LIVEKIT_API_KEY:-}"
+          urls:
+            - http://team:8787/api/hooks/livekit
+    ports:
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
     networks: [team]
 
   cloudflared:

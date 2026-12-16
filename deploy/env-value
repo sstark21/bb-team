@@ -1,0 +1,20 @@
+#!/bin/sh
+# env-value — read deploy/.env the way deploy.sh needs it (run from deploy/ on the host).
+#   env-value get KEY              the value of KEY (last line wins; quotes and a trailing comment dropped)
+#   env-value has-profile NAME     exit 0 when COMPOSE_PROFILES lists NAME
+#   env-value profiles-without NAME  COMPOSE_PROFILES without NAME (may be empty)
+# The shell's own COMPOSE_PROFILES wins over .env, as in docker compose.
+set -eu
+get() {
+  [ -f .env ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" .env | tail -n 1 | sed 's/[[:space:]]#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/'
+}
+profiles() {
+  if [ -n "${COMPOSE_PROFILES+x}" ]; then printf '%s\n' "$COMPOSE_PROFILES"; else get COMPOSE_PROFILES; fi | tr ', ' '\n\n' | sed '/^$/d'
+}
+case "${1:-}" in
+  get) get "$2" ;;
+  has-profile) profiles | grep -qx "$2" ;;
+  profiles-without) profiles | grep -vx "$2" | paste -sd, - || true ;;
+  *) echo "usage: env-value get KEY | has-profile NAME | profiles-without NAME" >&2; exit 2 ;;
+esac

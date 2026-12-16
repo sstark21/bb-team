@@ -1,5 +1,5 @@
 // Calls on the «Команда» page: the start button, the card under a call's message,
-// the embedded JaaS call, and «после созвона» in the call's thread.
+// the embedded call (the room's LiveKit page), and «после созвона» in the call's thread.
 import { useRef, useState, useSyncExternalStore } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
 import { proposedTasks } from "../lib/call-tasks";
@@ -23,7 +23,7 @@ export function StartCallButton({ rpc, channel, disabled }: { rpc: Rpc; channel:
   const { busy, error, run } = useAction();
   return (
     <>
-      <button type="button" className={btn} disabled={disabled || busy} title="Новая комната Jitsi; сообщение о созвоне появится в канале" onClick={() => run(() => rpc.call("callStart", { channel }))}>
+      <button type="button" className={btn} disabled={disabled || busy} title="Новая комната для созвона; сообщение о нём появится в канале" onClick={() => run(() => rpc.call("callStart", { channel }))}>
         📞 Созвон
       </button>
       {error ? <span className="text-xs text-destructive">{error}</span> : null}
@@ -63,7 +63,7 @@ export function CallCard({ call, rpc }: { call: PageCall; rpc: Rpc }) {
             Войти
           </button>
         )}
-        <button type="button" className={btn} disabled={busy} title="Закрывает звонок в чате, участников из Jitsi не отключает" onClick={() => run(() => rpc.call("callEnd", { rootId: call.root_id }))}>
+        <button type="button" className={btn} disabled={busy} title={call.provider === "jaas" ? "Закрывает звонок для всех: участники отключатся" : "Закрывает звонок в чате, участников meet.jit.si не отключает"} onClick={() => run(() => rpc.call("callEnd", { rootId: call.root_id }))}>
           Завершить
         </button>
       </div>
