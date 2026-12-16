@@ -7,6 +7,7 @@ import { realMentions } from "./agent";
 import {
   accessRequestResultSchema,
   agentSchema,
+  callSchema,
   channelSchema,
   fileMetaSchema,
   invocationSchema,
@@ -118,6 +119,15 @@ export class RoomClient {
   /** The owner gives the whole thread to their agent. */
   assignAgent(messageId: number, handle: string) {
     return this.call(assignResult, "POST", `/api/threads/${messageId}/assign`, { agent: handle });
+  }
+  startCall(channel: string) {
+    return this.call(z.object({ call: callSchema, message: messageSchema }), "POST", "/api/calls", { channel });
+  }
+  joinCall(id: string) {
+    return this.call(z.union([z.object({ url: z.string() }), z.object({ path: z.string().startsWith("/api/call/page#") })]), "POST", `/api/calls/${id}/join`, {});
+  }
+  endCall(id: string) {
+    return this.call(z.object({ call: callSchema }), "POST", `/api/calls/${id}/end`, {});
   }
   post(input: PostInput) {
     // every message of this plugin leaves through here: answers, notes, the CLI and the page

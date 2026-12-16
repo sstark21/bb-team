@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { Markdown, UrlLink } from "@get-bb/plugin-sdk/app";
 import { isMarkdownFile } from "../lib/protocol";
-import type { PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
+import type { PageCall, PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
+import { CallCard } from "./calls";
 import { AssignButton, TaskChip } from "./tasks";
 import { IssueDialog, LinkCards } from "./cards";
 import { dayLabel, nameHue, seriesPositions, type Position } from "../lib/bubbles";
@@ -295,11 +296,13 @@ export function MessageView({
   onOpenThread,
   compact,
   task,
+  call,
   agents = [],
   linear,
   meId,
   pos = SOLO,
 }: {
+  call?: PageCall | null;
   m: PageMessage;
   rpc: Rpc;
   invocations: PageInvocation[];
@@ -338,6 +341,7 @@ export function MessageView({
           ) : null}
           {issue ? <IssueDialog rpc={rpc} messageId={m.id} onClose={() => setIssue(false)} /> : null}
           {m.text ? <Markdown content={m.text} className="text-sm [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto" /> : null}
+          {call ? <CallCard call={call} rpc={rpc} /> : null}
           {m.access ? <AccessActions a={m.access} rpc={rpc} messageId={m.id} /> : null}
           <div className="flex min-w-0 flex-col gap-1 empty:hidden">
             <LinkCards refs={m.refs} cards={cards} />
@@ -399,10 +403,12 @@ export function Feed({
   rpc,
   onOpenThread,
   tasks = [],
+  calls = [],
   agents = [],
   linear,
   meId,
 }: {
+  calls?: PageCall[];
   tasks?: PageTask[];
   agents?: string[];
   linear: boolean;
@@ -431,7 +437,7 @@ export function Feed({
                 <span className="rounded-full bg-muted px-3 py-0.5 text-xs text-muted-foreground">{dayLabel(m.created_at)}</span>
               </div>
             ) : null}
-            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} task={tasks.find((t) => t.root_id === m.id)} agents={agents} linear={linear} meId={meId} pos={pos} />
+            <MessageView m={m} rpc={rpc} cards={cards} invocations={invocations.filter((i) => i.message_id === m.id)} onOpenThread={onOpenThread} task={tasks.find((t) => t.root_id === m.id)} call={calls.find((c) => c.root_id === m.id)} agents={agents} linear={linear} meId={meId} pos={pos} />
           </div>
         );
       })}

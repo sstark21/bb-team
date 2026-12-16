@@ -25,6 +25,10 @@ services:
       TEAM_GUEST_CALLS: ${TEAM_GUEST_CALLS:-off}
       # signing secret of the Linear webhook (Linear → Settings → API → Webhooks); empty: no webhook route
       LINEAR_WEBHOOK_SECRET: ${LINEAR_WEBHOOK_SECRET:-}
+      # calls inside the chat through JaaS (8x8); empty: a call is a link to meet.jit.si
+      JAAS_APP_ID: ${JAAS_APP_ID:-}
+      JAAS_KEY_ID: ${JAAS_KEY_ID:-}
+      JAAS_PRIVATE_KEY_B64: ${JAAS_PRIVATE_KEY_B64:-}
       # "1": start an empty room although backups/ holds copies of one (otherwise the room refuses to start)
       TEAM_ALLOW_NEW_DB: ${TEAM_ALLOW_NEW_DB:-}
     networks: [team]

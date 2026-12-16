@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
+import { callPage } from "./call-page";
+import { Calls, type JaasConfig } from "./calls";
 import { linearChange, linearSignatureOk, MAX_SKEW_MS, MAX_WEBHOOK_BYTES } from "./linear";
 import { MIN_PLUGIN_VERSION, Room, RoomError, SERVER_VERSION, type Member, type RoomEvent } from "./room";
 
@@ -53,7 +55,8 @@ export function servedPluginVersion(root: string): string | null {
   }
 }
 
-export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number }): RoomServer {
+export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number; jaas?: JaasConfig | null }): RoomServer {
+  const calls = new Calls(room, opts.jaas ?? null);
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
   mkdirSync(join(opts.dataDir, "files"), { recursive: true });
   const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
@@ -153,6 +156,11 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
       const gen = room.tokenGen(id);
       for (const ws of set) if (gen === null || gen !== ws.data.tokenGen) ws.close(4001, gen === null ? "revoked" : "token changed");
     }
+    try {
+      calls.sweep();
+    } catch (e) {
+      log(`calls sweep: ${e instanceof Error ? e.message : String(e)}`);
+    }
     fanOut();
   }, 2000);
   // Keeps Cloudflare and NATs from idling the connection out.
@@ -193,6 +201,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     agents: room.agents(),
     integrations: room.integrations(),
     tasks: room.tasks(),
+    calls: calls.list(),
     last_event_id: room.lastEventId(),
   });
 
@@ -233,6 +242,13 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     if (m === "POST" && (mm = p.match(/^\/api\/threads\/(\d+)\/assign$/))) {
       const b = await body();
       return json(room.assignAgent(me, Number(mm[1]), String(b.agent ?? "")), 201);
+    }
+    if (m === "POST" && p === "/api/calls") {
+      const b = await body();
+      return json(calls.start(me, String(b.channel ?? "general")), 201);
+    }
+    if (m === "POST" && (mm = p.match(/^\/api\/calls\/(call_[0-9a-f]+)\/(join|end)$/))) {
+      return json(mm[2] === "end" ? { call: calls.end(mm[1]!) } : calls.join(me, mm[1]!));
     }
     if (m === "GET" && p === "/api/plugin.tar.gz") {
       const file = pluginArchive();
@@ -347,6 +363,23 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
           return await linearHook(req);
         } catch (e) {
           log(`500 linear hook: ${e instanceof Error ? e.stack : String(e)}`);
+          return json({ error: "internal error" }, 500);
+        }
+      }
+      // The call page is static, and its presence reports carry their own ticket: no member token.
+      if (url.pathname === "/api/call/page" && req.method === "GET") return callPage();
+      if (url.pathname === "/api/call/presence" && req.method === "POST") {
+        try {
+          // anyone can reach this route: never buffer a body whose size is unknown
+          const len = req.headers.get("content-length");
+          if (!len || !/^\d+$/.test(len)) return json({ error: "content-length required" }, 411);
+          if (Number(len) > 1024) return json({ error: "too large" }, 413);
+          const b = (await req.json().catch(() => null)) as { state?: unknown } | null;
+          calls.presence(bearer(req), b?.state);
+          return json({ ok: true });
+        } catch (e) {
+          if (e instanceof RoomError) return json({ error: e.message }, e.status);
+          log(`500 call presence: ${e instanceof Error ? e.stack : String(e)}`);
           return json({ error: "internal error" }, 500);
         }
       }

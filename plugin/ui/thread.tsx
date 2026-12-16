@@ -1,13 +1,14 @@
 // The thread panel on the right.
 import { useEffect, useState } from "react";
-import type { PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
+import type { PageCall, PageCardData, PageInvocation, PageMessage, PageTask } from "../server";
 import { btn, errText, plural, type Mentionable, type Rpc } from "./common";
 import { Composer } from "./composer";
 import { Feed, MessageView } from "./feed";
+import { AfterCall } from "./calls";
 import { TaskBar } from "./tasks";
 
 export function ThreadPanel({ rpc, rootId, channel, mentionables, disabled, onClose, version, agents, linear, meId }: { rpc: Rpc; rootId: number; channel: string; mentionables: Mentionable[]; disabled: boolean; onClose: () => void; version: number; agents: string[]; linear: boolean; meId?: string }) {
-  const [data, setData] = useState<{ messages: PageMessage[]; invocations: PageInvocation[]; cards: Record<string, PageCardData>; task: PageTask | null } | null>(null);
+  const [data, setData] = useState<{ messages: PageMessage[]; invocations: PageInvocation[]; cards: Record<string, PageCardData>; task: PageTask | null; call: PageCall | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     rpc.call("thread", { rootId }).then(setData, (e) => setError(errText(e)));
@@ -22,6 +23,7 @@ export function ThreadPanel({ rpc, rootId, channel, mentionables, disabled, onCl
         </button>
       </div>
       {data ? <TaskBar rpc={rpc} rootId={rootId} task={data.task} agents={agents} /> : null}
+      {data?.call ? <AfterCall key={rootId} rpc={rpc} rootId={rootId} messages={data.messages} /> : null}
       <div className="min-h-0 flex-1 overflow-y-auto px-1 py-2">
         {error ? <div className="p-3 text-xs text-destructive">{error}</div> : null}
         {root ? <MessageView m={root} rpc={rpc} cards={data!.cards} invocations={data!.invocations.filter((i) => i.message_id === root.id)} compact linear={linear} meId={meId} /> : null}
