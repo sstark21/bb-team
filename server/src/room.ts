@@ -36,7 +36,7 @@ export { MAX_CHAIN_DEPTH, MAX_TEXT };
 export type { Agent, Channel, FileMeta, Invocation, InvocationStatus, Member, Message, Skip, Task };
 export type RoomEvent = RawRoomEvent;
 
-export const SERVER_VERSION = "0.7.0";
+export const SERVER_VERSION = "0.8.0";
 /** 0.6: guest calls run behind the guard of 0.6; older plugins run them in a worktree without it. */
 export const MIN_PLUGIN_VERSION = "0.6.0";
 /** Older plugins run calls not from the owner without the guard (lib/guest.ts), and 0.7.0 adds the «patch, not PR» rules and note. Keep equal to the plugin version of the release (PR #12 ships 0.7.0 too). */

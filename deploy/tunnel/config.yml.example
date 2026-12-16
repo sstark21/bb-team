@@ -1,9 +1,16 @@
 # Copy to config.yml on the host and put the tunnel's credentials in creds.json.
-# Only the API, the WebSocket and the health check go out.
+# Only the API, the WebSocket and the health check of the room go out, and (for calls)
+# the signalling of LiveKit on its own host name. LiveKit's media does not use the tunnel.
 tunnel: <tunnel-uuid>
 credentials-file: /etc/cloudflared/creds.json
 ingress:
   - hostname: team.kotproject.dev
     path: ^/(api/.*|healthz)$
     service: http://team:8787
+  # calls on our LiveKit (profile "calls"); <rtc-host> is LIVEKIT_URL without wss://.
+  # Only what browsers use: / (livekit-client checks the server with HEAD), /rtc… (signalling,
+  # its validate). The room API (/twirp) is reached inside compose and does not go out.
+  - hostname: <rtc-host>
+    path: ^/(rtc(/.*)?)?$
+    service: http://livekit:7880
   - service: http_status:404

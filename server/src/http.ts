@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { MAX_FILE_BYTES } from "../../plugin/lib/protocol";
-import { callPage } from "./call-page";
-import { Calls, type JaasConfig } from "./calls";
+import { callAsset, callPage, callScript } from "./call-page";
+import { Calls, RECONCILE_MS, type LivekitConfig } from "./calls";
 import { linearChange, linearSignatureOk, MAX_SKEW_MS, MAX_WEBHOOK_BYTES } from "./linear";
 import { MIN_PLUGIN_VERSION, Room, RoomError, SERVER_VERSION, type Member, type RoomEvent } from "./room";
 
@@ -39,6 +39,9 @@ const bearer = (req: Request) => req.headers.get("authorization")?.replace(/^Bea
 const num = (v: string | null) => (v && /^\d+$/.test(v) ? Number(v) : undefined);
 
 export const LINEAR_HOOK_PATH = "/api/hooks/linear";
+export const LIVEKIT_HOOK_PATH = "/api/hooks/livekit";
+/** A LiveKit webhook is a few KB of JSON. */
+const MAX_LIVEKIT_HOOK_BYTES = 64 * 1024;
 
 /**
  * The version in plugin/package.json when this server can serve the plugin archive
@@ -55,9 +58,11 @@ export function servedPluginVersion(root: string): string | null {
   }
 }
 
-export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number; jaas?: JaasConfig | null }): RoomServer {
-  const calls = new Calls(room, opts.jaas ?? null);
+export function startServer(room: Room, opts: { port: number; hostname?: string; dataDir: string; log?: (s: string) => void; linearSecret?: string | null; now?: () => number; livekit?: LivekitConfig | null; fetch?: (input: string, init: RequestInit) => Promise<Response> }): RoomServer {
   const log = opts.log ?? ((s: string) => console.log(`[${new Date().toISOString()}] ${s}`));
+  const calls = new Calls(room, opts.livekit ?? null, { log, fetch: opts.fetch });
+  // build the call page now: a broken bundle shows in the log at start, not at the first call
+  if (calls.livekit) callScript().catch((e) => log(`call page: ${e instanceof Error ? e.message : String(e)}`));
   mkdirSync(join(opts.dataDir, "files"), { recursive: true });
   const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
   /** Unauthenticated sockets, oldest first (Set keeps insertion order). */
@@ -163,6 +168,13 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     }
     fanOut();
   }, 2000);
+  // Who is in each open LiveKit call, from LiveKit itself (the webhook is the fast path).
+  const reconcile = setInterval(() => {
+    calls
+      .reconcile()
+      .then(fanOut)
+      .catch((e) => log(`calls reconcile: ${e instanceof Error ? e.message : String(e)}`));
+  }, RECONCILE_MS);
   // Keeps Cloudflare and NATs from idling the connection out.
   const ping = setInterval(() => sendAll({ type: "ping", at: Date.now() }), 30_000);
 
@@ -366,20 +378,35 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
           return json({ error: "internal error" }, 500);
         }
       }
-      // The call page is static, and its presence reports carry their own ticket: no member token.
-      if (url.pathname === "/api/call/page" && req.method === "GET") return callPage();
-      if (url.pathname === "/api/call/presence" && req.method === "POST") {
+      // The call page is static (the token rides in the fragment), and LiveKit signs its webhook: no member token.
+      if (url.pathname.startsWith("/api/call/page") && req.method === "GET") {
+        if (!calls.livekit) return json({ error: "not found" }, 404);
+        try {
+          if (url.pathname === "/api/call/page") return callPage(calls.livekit.url);
+          if (url.pathname === "/api/call/page.js" || url.pathname === "/api/call/page.css") return await callAsset(url.pathname === "/api/call/page.js" ? "page.js" : "page.css");
+        } catch (e) {
+          log(`500 call page: ${e instanceof Error ? e.message : String(e)}`);
+          return json({ error: "internal error" }, 500);
+        }
+        return json({ error: "not found" }, 404);
+      }
+      if (url.pathname === LIVEKIT_HOOK_PATH && req.method === "POST") {
         try {
           // anyone can reach this route: never buffer a body whose size is unknown
           const len = req.headers.get("content-length");
           if (!len || !/^\d+$/.test(len)) return json({ error: "content-length required" }, 411);
-          if (Number(len) > 1024) return json({ error: "too large" }, 413);
-          const b = (await req.json().catch(() => null)) as { state?: unknown } | null;
-          calls.presence(bearer(req), b?.state);
+          if (Number(len) > MAX_LIVEKIT_HOOK_BYTES) return json({ error: "too large" }, 413);
+          const body = await req.text();
+          if (body.length > MAX_LIVEKIT_HOOK_BYTES) return json({ error: "too large" }, 413);
+          calls.hook(req.headers.get("authorization"), body);
+          fanOut();
           return json({ ok: true });
         } catch (e) {
-          if (e instanceof RoomError) return json({ error: e.message }, e.status);
-          log(`500 call presence: ${e instanceof Error ? e.stack : String(e)}`);
+          if (e instanceof RoomError) {
+            if (e.status === 401) log("livekit hook: bad signature");
+            return json({ error: e.message }, e.status);
+          }
+          log(`500 livekit hook: ${e instanceof Error ? e.stack : String(e)}`);
           return json({ error: "internal error" }, 500);
         }
       }
@@ -457,6 +484,7 @@ export function startServer(room: Room, opts: { port: number; hostname?: string;
     online,
     stop: () => {
       clearInterval(sweep);
+      clearInterval(reconcile);
       clearInterval(ping);
       server.stop(true);
     },

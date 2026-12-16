@@ -94,9 +94,11 @@ export const taskSchema = z.object({
   updated_at: z.number(),
 });
 /**
- * A call held by a root message of a channel. `url` is set for meet.jit.si rooms; a JaaS room
- * is joined through the server (POST /api/calls/:id/join). `active`: member ids in the call now,
- * `participants`: everyone who was in it.
+ * A call held by a root message of a channel. `url` is set for meet.jit.si rooms (`meet`).
+ * `jaas` means an embedded call joined through the server (POST /api/calls/:id/join → the room's
+ * call page): JaaS on server 0.7, our LiveKit since server 0.8. The name stays so plugins
+ * 0.8–0.10, whose schema knows only these two, keep reading the room's state.
+ * `active`: member ids in the call now, `participants`: everyone who was in it.
  */
 export const callSchema = z.object({
   id: z.string(),
